@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Label</key><string>com.leakguard.daemon</string>
+  <key>ProgramArguments</key><array>
+    <string>/usr/bin/env</string><string>python3</string>
+    <string>/Users/YOUR_NAME/leak-guard/bin/leakguard</string><string>daemon</string></array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardErrorPath</key><string>/Users/YOUR_NAME/.leakguard/daemon.err.log</string>
+</dict></plist>

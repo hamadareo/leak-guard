@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>leak-guard 見張り番</title>
+<style>
+  :root { --bg:#03060a; --panel:#070c13; --panel2:#0b121b; --line:#0f2a35; --line2:#17475a;
+          --ink:#d6f6ff; --muted:#6f98a8; --faint:#3b5c6b;
+          --allow:#00f0ff; --ask:#ffd23f; --deny:#ff2e63; --touch:#b14dff; --accent:#00f0ff;
+          --mono:ui-monospace,"SF Mono",Menlo,Consolas,monospace; --cut:12px; }
+  * { box-sizing:border-box; }
+  html, body { height:100%; margin:0; overflow:hidden; }   /* ページ全体はスクロールさせない */
+  body { color:var(--ink); font:16px/1.5 -apple-system,"Hiragino Sans","Hiragino Kaku Gothic ProN","Noto Sans JP",sans-serif;
+         background:
+           radial-gradient(900px 420px at 12% -8%, rgba(0,240,255,.13), transparent 70%),
+           radial-gradient(700px 360px at 100% 105%, rgba(177,77,255,.10), transparent 70%),
+           linear-gradient(rgba(0,240,255,.035) 1px, transparent 1px) 0 0/44px 44px,
+           linear-gradient(90deg, rgba(0,240,255,.035) 1px, transparent 1px) 0 0/44px 44px,
+           var(--bg);
+         display:grid; grid-template-rows:auto auto auto auto 1fr; gap:10px; padding:0 18px 14px; }
+  /* 走査線：画面全体にごく薄く */
+  body::after { content:""; position:fixed; inset:0; pointer-events:none; z-index:50;
+         background:repeating-linear-gradient(0deg, rgba(0,0,0,.12) 0 1px, transparent 1px 4px); mix-blend-mode:multiply; }
+  header { margin:0 -18px; padding:10px 22px; display:flex; align-items:center; gap:16px; border-bottom:1px solid var(--line2);
+           background:linear-gradient(180deg,#071018,#050a10); position:relative; }
+  header::after { content:""; position:absolute; left:0; right:0; bottom:-1px; height:1px;
+           background:linear-gradient(90deg, transparent, var(--accent), transparent); opacity:.7; }
+  header h1 { margin:0; font:800 21px var(--mono); letter-spacing:.14em; text-transform:uppercase; color:#eaffff;
+           text-shadow:-1.5px 0 rgba(255,46,99,.75), 1.5px 0 rgba(0,240,255,.75), 0 0 14px rgba(0,240,255,.45); }
+  header h1 small { font:500 13px var(--mono); color:var(--muted); margin-left:12px; letter-spacing:.08em; text-transform:none; text-shadow:none; }
+  header h1 small::before { content:"// "; color:var(--accent); }
+  header .st { margin-left:auto; font:13px var(--mono); color:var(--muted); display:flex; align-items:center; gap:12px; }
+  .llm { font:12.5px var(--mono); color:var(--muted); padding:2px 10px; border:1px solid var(--line2); display:inline-flex; align-items:center; gap:8px;
+         clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); }
+  .llm b { color:#ffd9ff; font-weight:700; } .llm .ld { width:7px; height:7px; border-radius:50%; background:#5b7480; }
+  .llm.on .ld { background:var(--allow); box-shadow:0 0 8px var(--allow); } .llm.off .ld { background:var(--ask); box-shadow:0 0 8px var(--ask); }
+  .llm.none b { color:var(--muted); }
+  #clock { color:var(--accent); letter-spacing:.1em; text-shadow:0 0 10px rgba(0,240,255,.6); }
+  .dot { display:inline-block; width:9px; height:9px; border-radius:50%; background:var(--allow); margin-right:8px; box-shadow:0 0 12px var(--allow), 0 0 3px #fff; }
+  .dot.off { background:var(--deny); box-shadow:0 0 12px var(--deny); }
+  #rv { font:12.5px var(--mono); border:1px solid var(--line2); background:transparent; color:var(--muted); padding:3px 12px; cursor:pointer;
+        clip-path:polygon(7px 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%,0 7px); }
+  #rv:hover { color:#031014; background:var(--accent); border-color:var(--accent); }
+
+  /* 見張りの目 */
+  #banner { --c:var(--allow); position:relative; padding:14px 24px 14px 92px; font-size:26px; font-weight:800; letter-spacing:.03em;
+            display:flex; align-items:center; gap:16px; color:#effcff; overflow:hidden;
+            background:linear-gradient(90deg, color-mix(in srgb, var(--c) 26%, #050a10) 0%, #050a10 75%);
+            box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--c) 60%, transparent), 0 0 28px color-mix(in srgb, var(--c) 18%, transparent);
+            clip-path:polygon(var(--cut) 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%,0 var(--cut)); }
+  #banner::before { content:""; position:absolute; left:28px; top:50%; width:30px; height:30px; margin-top:-15px; border-radius:50%;
+            background:radial-gradient(circle at 35% 35%, #fff 0 10%, var(--c) 32%, color-mix(in srgb, var(--c) 35%, #000) 100%);
+            box-shadow:0 0 26px var(--c), 0 0 60px color-mix(in srgb, var(--c) 40%, transparent); }
+  #banner::after { content:""; position:absolute; left:28px; top:50%; width:30px; height:30px; margin-top:-15px; border-radius:50%;
+            border:2px solid var(--c); animation:ping 2.6s ease-out infinite; }
+  #banner i.sweep { position:absolute; top:0; bottom:0; width:120px; left:-140px; pointer-events:none;
+            background:linear-gradient(90deg, transparent, color-mix(in srgb, var(--c) 28%, transparent), transparent); animation:sweep 7s linear infinite; }
+  @keyframes ping { 0% { transform:scale(1); opacity:.9; } 80%,100% { transform:scale(2.7); opacity:0; } }
+  @keyframes sweep { 0% { left:-140px; } 55%,100% { left:105%; } }
+  @media (prefers-reduced-motion: reduce) { #banner::after, #banner i.sweep { animation:none; opacity:0; } }
+  #banner small { font:500 14px var(--mono); color:var(--muted); letter-spacing:.02em; }
+  #banner.ask { --c:var(--ask); } #banner.deny { --c:var(--deny); } #banner.touch { --c:var(--touch); } #banner.off { --c:#5b7480; }
+  #banner.off::after, #banner.off i.sweep { animation:none; opacity:0; }
+
+  .cards { display:grid; grid-template-columns:repeat(4,1fr); gap:12px; }
+  .card { background:linear-gradient(180deg, color-mix(in srgb, var(--c) 9%, #060b11), #060b11); padding:8px 16px; display:flex; align-items:baseline; gap:12px;
+          box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--c) 38%, transparent), inset 0 2px 0 var(--c);
+          clip-path:polygon(var(--cut) 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%,0 var(--cut)); }
+  .card .n { font:800 46px/1 var(--mono); letter-spacing:.02em; color:var(--c); font-variant-numeric:tabular-nums;
+             text-shadow:0 0 18px color-mix(in srgb, var(--c) 70%, transparent), 0 0 2px var(--c); }
+  .card .l { color:var(--muted); font-size:14px; font-weight:600; letter-spacing:.04em; }
+  .allow { --c:var(--allow); } .ask { --c:var(--ask); } .deny { --c:var(--deny); } .touch { --c:var(--touch); }
+
+  main { display:grid; grid-template-columns:minmax(0,1.7fr) minmax(0,1fr); gap:12px; min-height:0; }
+  .panel { position:relative; background:linear-gradient(180deg,#08101a,var(--panel)); border:1px solid var(--line); padding:12px 14px;
+           display:flex; flex-direction:column; min-height:0; overflow:hidden; }
+  /* 角の括弧（HUD） */
+  .panel::before, .panel::after { content:""; position:absolute; width:16px; height:16px; pointer-events:none; border:0 solid var(--accent); filter:drop-shadow(0 0 4px var(--accent)); }
+  .panel::before { left:-1px; top:-1px; border-width:2px 0 0 2px; }
+  .panel::after { right:-1px; bottom:-1px; border-width:0 2px 2px 0; }
+  .panel h2 { margin:0 0 8px; font-size:15px; font-weight:700; color:var(--ink); display:flex; align-items:center; gap:10px; letter-spacing:.08em; }
+  .panel h2::before { content:"//"; font:700 14px var(--mono); color:var(--accent); text-shadow:0 0 8px var(--accent); }
+  .chips { margin-left:auto; display:flex; gap:6px; }
+  .chips button { border:1px solid var(--line2); background:transparent; padding:2px 13px; cursor:pointer; font:inherit; font-size:13px; color:var(--muted);
+          clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); }
+  .chips button:hover { color:var(--accent); border-color:var(--accent); }
+  .chips button.on { background:var(--accent); color:#021015; border-color:var(--accent); font-weight:800; box-shadow:0 0 14px rgba(0,240,255,.5); }
+  #list { flex:1; min-height:0; overflow:hidden; display:flex; flex-direction:column; }
+  .row { display:grid; grid-template-columns:76px 84px 112px 138px minmax(0,1fr); gap:10px; align-items:center;
+         height:50px; flex:0 0 50px; padding:0 8px; border-bottom:1px solid var(--line); cursor:pointer; font-size:15.5px; }
+  .row:hover { background:rgba(0,240,255,.05); } .row.sel { background:rgba(0,240,255,.09); box-shadow:inset 3px 0 0 var(--accent); }
+  .row .op { font:14px var(--mono); color:#a9d8e6; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+  .row .work { font:700 12.5px var(--mono); color:#7dfbff; background:rgba(0,240,255,.08); border:1px solid rgba(0,240,255,.3); padding:0 8px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .row .t { color:var(--faint); font:13.5px var(--mono); } .row .tool { white-space:nowrap; font-size:14.5px; color:var(--muted); }
+  .tag { display:inline-block; padding:1px 12px; font-size:13.5px; font-weight:800; text-align:center; letter-spacing:.06em;
+         color:var(--c); background:color-mix(in srgb, var(--c) 13%, transparent); border:1px solid color-mix(in srgb, var(--c) 65%, transparent);
+         clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); }
+  .tag.allow { --c:var(--allow); } .tag.ask { --c:var(--ask); } .tag.deny { --c:var(--deny); } .tag.touched { --c:var(--touch); }
+
+  .side { display:flex; flex-direction:column; gap:12px; min-height:0; }
+  .side .panel.grow { flex:1 1 auto; } .side .panel.fixed { flex:0 0 auto; }
+  #detail { flex:1; min-height:0; overflow:hidden; font-size:15.5px; }
+  #detail .k { color:var(--accent); font:12px var(--mono); margin-top:8px; letter-spacing:.06em; opacity:.85; }
+  #detail .v { white-space:pre-wrap; word-break:break-all; display:-webkit-box; -webkit-line-clamp:4; -webkit-box-orient:vertical; overflow:hidden; }
+  #detail .v.mono { font:13.5px var(--mono); color:#a9d8e6; }
+  #alert, #alert.show { display:none !important; }
+  .proj { padding:5px 0; border-bottom:1px solid var(--line); } .proj:last-child { border:0; }
+  .muted { color:var(--muted); } code { background:#0a1a22; color:#7dfbff; padding:0 6px; font:12.5px var(--mono); border:1px solid var(--line2); }
+  .cand { border:1px solid color-mix(in srgb, var(--ask) 65%, transparent); background:color-mix(in srgb, var(--ask) 7%, transparent); padding:8px 12px; margin-bottom:8px; }
+  .cand ul { margin:4px 0 8px 18px; padding:0; font-size:14px; }
+  .cand button { font:inherit; font-size:14px; font-weight:800; padding:6px 14px; border:1px solid var(--line2); cursor:pointer; background:transparent; color:var(--ink);
+          clip-path:polygon(7px 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%,0 7px); }
+  .cand button.ok { background:var(--allow); color:#021015; border-color:var(--allow); box-shadow:0 0 18px rgba(0,240,255,.5); }
+  .sg { display:flex; justify-content:space-between; align-items:center; gap:8px; padding:4px 0; border-bottom:1px solid var(--line); font-size:14px; }
+  .sg button { font:inherit; font-size:12.5px; font-weight:700; padding:2px 10px; border:1px solid var(--line2); cursor:pointer; background:transparent; color:var(--ink);
+          clip-path:polygon(6px 0,100% 0,100% calc(100% - 6px),calc(100% - 6px) 100%,0 100%,0 6px); white-space:nowrap; }
+  .sg button:hover { color:var(--accent); border-color:var(--accent); }
+  .charts svg { display:block; width:100%; }
+  .legend { display:flex; gap:12px; flex-wrap:wrap; font:12px var(--mono); color:var(--muted); margin-top:4px; }
+  .legend i { display:inline-block; width:10px; height:10px; margin-right:5px; vertical-align:-1px; box-shadow:0 0 6px currentColor; }
+  .twin { display:grid; grid-template-columns:112px 1fr; gap:10px; align-items:center; }
+  .flow { display:flex; align-items:center; gap:6px; }
+  .flow .box { flex:1 1 0; min-width:0; text-align:center; border:1px solid var(--line2); padding:4px 2px; background:var(--panel2); line-height:1.2; font-size:12.5px; color:var(--muted); white-space:nowrap;
+          clip-path:polygon(7px 0,100% 0,100% calc(100% - 7px),calc(100% - 7px) 100%,0 100%,0 7px); }
+  .flow .box b { display:block; font:800 21px var(--mono); color:var(--ink); }
+  .flow .box.r { border-color:#10706f; } .flow .box.l { border-color:#5a3fb0; }
+  .flow .arr { color:var(--accent); font-size:14px; flex:0 0 auto; text-shadow:0 0 8px var(--accent); }
+  .flow .outs { flex:0 0 92px; display:flex; flex-direction:column; gap:3px; }
+  .flow .outs span { padding:0 8px; font:800 13px var(--mono); display:flex; justify-content:space-between; white-space:nowrap; background:color-mix(in srgb, var(--c) 15%, transparent); color:var(--c); border:1px solid color-mix(in srgb, var(--c) 55%, transparent); }
+  .foot { font:11.5px var(--mono); color:var(--faint); margin-top:6px; }
+  #ticker { position:relative; height:38px; overflow:hidden; display:flex; align-items:center; border:1px solid var(--line2); background:#050b11;
+            clip-path:polygon(var(--cut) 0,100% 0,100% calc(100% - var(--cut)),calc(100% - var(--cut)) 100%,0 100%,0 var(--cut)); }
+  #ticker .lab { flex:0 0 auto; z-index:2; padding:0 16px 0 22px; height:100%; display:flex; align-items:center; font:800 13px var(--mono); letter-spacing:.14em;
+            color:#021015; background:var(--accent); clip-path:polygon(0 0,100% 0,calc(100% - 12px) 100%,0 100%); box-shadow:0 0 18px rgba(0,240,255,.5); }
+  #ticker.alert .lab { background:var(--deny); color:#fff; box-shadow:0 0 18px rgba(255,46,99,.6); }
+  #ticker .win { flex:1; overflow:hidden; mask-image:linear-gradient(90deg, transparent 0, #000 40px, #000 calc(100% - 40px), transparent 100%); -webkit-mask-image:linear-gradient(90deg, transparent 0, #000 40px, #000 calc(100% - 40px), transparent 100%); }
+  #ticker .track { display:inline-flex; white-space:nowrap; will-change:transform; animation:marq var(--dur,60s) linear infinite; }
+  #ticker:hover .track { animation-play-state:paused; }
+  #ticker .it { display:inline-flex; align-items:center; gap:10px; padding-right:46px; font-size:14.5px; color:#bfe6f1; }
+  #ticker .it b { font:800 12.5px var(--mono); padding:0 8px; color:var(--c); border:1px solid color-mix(in srgb, var(--c) 65%, transparent); background:color-mix(in srgb, var(--c) 14%, transparent); }
+  #ticker .it time { font:12.5px var(--mono); color:var(--faint); }
+  #ticker .it.deny { --c:var(--deny); } #ticker .it.ask { --c:var(--ask); } #ticker .it.touched { --c:var(--touch); } #ticker .it.ok { --c:var(--allow); }
+  @keyframes marq { from { transform:translateX(0); } to { transform:translateX(-50%); } }
+  @media (prefers-reduced-motion: reduce) { #ticker .track { animation:none; } }
+  :focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
+  @media (max-width:1280px) { .twin { grid-template-columns:1fr; } #donut { display:none; } }
+  @media (max-width:900px) { main { grid-template-columns:1fr; } .side { display:none; }
+    .cards { grid-template-columns:repeat(2,1fr); } .card .n { font-size:30px; }
+    .row { grid-template-columns:58px 70px minmax(0,1fr); } .row .tool, .row .work { display:none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>leak-guard<small>見張り番</small></h1>
+  <div class="st"><span id="mr" class="llm"></span><span id="hk" class="llm"></span><span id="llm" class="llm"></span><span id="clock"></span><span><span id="dot" class="dot"></span><span id="status">接続中…</span></span><button id="rv" onclick="resetView()">表示をリセット</button></div>
+</header>
+<div id="ticker"><div class="lab">LIVE</div><div class="win"><div class="track" id="track"></div></div></div>
+<div id="banner" class="off"><i class="sweep"></i><span id="btxt">状態を確認中…</span></div>
+<div class="cards">
+  <div class="card allow"><div class="n" id="c-allow">–</div><div class="l">今日 通した</div></div>
+  <div class="card ask"><div class="n" id="c-ask">–</div><div class="l">今日 確認した</div></div>
+  <div class="card deny"><div class="n" id="c-deny">–</div><div class="l">今日 止めた</div></div>
+  <div class="card touch"><div class="n" id="c-touched">–</div><div class="l">触れた可能性</div></div>
+</div>
+<main>
+  <section class="panel">
+    <h2>最近の判定
+      <span class="chips" id="chips">
+        <button data-f="" class="on">すべて</button><button data-f="deny">止めた</button>
+        <button data-f="ask">確認</button><button data-f="touched">触れた</button><button data-f="allow">通した</button>
+      </span></h2>
+    <div id="list"></div>
+  </section>
+  <div class="side">
+    <div id="alert"></div>
+    <section class="panel fixed charts"><h2>24時間の推移</h2><div id="bars"></div>
+      <div class="legend"><span><i style="background:var(--allow)"></i>通した</span><span><i style="background:var(--ask)"></i>確認</span><span><i style="background:var(--deny)"></i>止めた</span><span><i style="background:var(--touch)"></i>触れた</span></div></section>
+    <section id="flowpanel" class="panel fixed charts"><h2>今日の内訳と判定の流れ</h2>
+      <div class="twin"><div id="donut"></div><div id="flow" class="flow"></div></div></section>
+    <section class="panel grow"><h2 id="dtitle" title="クリックでプロジェクト表示に戻る">登録中のプロジェクト</h2><div id="detail"></div><div class="foot" id="foot"></div></section>
+  </div>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let filter = "", rows = [], sel = null;
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const label = {allow:"通した", ask:"確認", deny:"止めた", touched:"触れた"};
+const hhmmss = ts => (ts||"").slice(11,19);
+const toolJa = t => ({Bash:"コマンド", PowerShell:"コマンド", Read:"読む", Edit:"編集", Write:"書く", Grep:"検索", Glob:"一覧", Agent:"子エージェント", Task:"子エージェント", NotebookEdit:"ノート編集"}[t] || (String(t||"").startsWith("mcp__") ? "外部ツール" : t));
+const ROW_H = 50;
+function fitCount(){ return Math.max(4, Math.floor(($("list").clientHeight || 300) / ROW_H)); }
+function renderList(){
+  const n = fitCount();
+  $("list").innerHTML = rows.slice(0, n).map((r,i) =>
+    "<div class='row"+(sel===r.ts+r.input?" sel":"")+"' data-i='"+i+"'><span class='t'>"+esc(hhmmss(r.ts))+"</span>"+
+    "<span><span class='tag "+esc(r.decision)+"'>"+(label[r.decision]||esc(r.decision))+"</span></span>"+
+    "<span class='tool'>"+esc(toolJa(r.tool))+"</span><span class='work' title='"+esc(r.work||"")+"'>"+esc(r.work||"")+"</span><span class='op'>"+esc(r.input)+"</span></div>").join("")
+    || "<div class='muted' style='padding:14px'>該当する記録はありません。</div>";
+}
+const C = {allow:"#00f0ff", ask:"#ffd23f", deny:"#ff2e63", touched:"#b14dff"};
+function drawBars(hours){
+  const W=480, H=118, base=94, top=6, bw=12, gap=7.2; let max=1;
+  hours.forEach(h => max=Math.max(max, h.allow+h.ask+h.deny+h.touched));
+  let g="";
+  hours.forEach((h,i) => { let y=base; const x=6+i*(bw+gap);
+    for (const k of ["allow","ask","deny","touched"]) { if(!h[k]) continue;
+      const ht=Math.max(3, (base-top)*h[k]/max); y-=ht; g+="<rect x='"+x+"' y='"+y+"' width='"+bw+"' height='"+ht+"' rx='2' fill='"+C[k]+"'/>"; }
+    if (i%4===0 || i===hours.length-1) g+="<text x='"+(i===0?x:x+bw/2)+"' y='"+(H-6)+"' font-size='13' fill='#6f98a8' text-anchor='"+(i===0?"start":"middle")+"'>"+h.h+"時</text>"; });
+  $("bars").innerHTML="<svg viewBox='0 0 "+W+" "+H+"'><line x1='0' x2='"+W+"' y1='"+base+"' y2='"+base+"' stroke='#17475a'/>"+g+"</svg>";
+}
+function drawDonut(t, touched){
+  const parts=[["allow",t.allow],["ask",t.ask],["deny",t.deny],["touched",touched]], total=parts.reduce((a,b)=>a+b[1],0);
+  const R=46, CIR=2*Math.PI*R; let off=0, arcs="";
+  if(total>0) parts.forEach(([k,v]) => { if(!v) return; const len=CIR*v/total;
+    arcs+="<circle r='"+R+"' cx='64' cy='64' fill='none' stroke='"+C[k]+"' stroke-width='20' stroke-dasharray='"+len+" "+(CIR-len)+"' stroke-dashoffset='"+(-off)+"' transform='rotate(-90 64 64)'/>"; off+=len; });
+  else arcs="<circle r='"+R+"' cx='64' cy='64' fill='none' stroke='#17475a' stroke-width='20'/>";
+  $("donut").innerHTML="<svg viewBox='0 0 128 128' style='width:112px'>"+arcs+"<text x='64' y='62' font-size='24' font-weight='800' text-anchor='middle' fill='#d6f6ff'>"+total+"</text><text x='64' y='82' font-size='12' text-anchor='middle' fill='#6f98a8'>今日の件数</text></svg>";
+}
+function drawFlow(t, e){
+  const tot=t.allow+t.ask+t.deny;
+  $("flow").innerHTML="<div class='box'>操作<b>"+tot+"</b></div><span class='arr'>→</span>"+
+   "<div class='box r'>規則<b>"+e.rule+"</b></div><span class='arr'>→</span>"+
+   "<div class='box l'>AI判定<b>"+e.llm+"</b></div><span class='arr'>→</span>"+
+   "<div class='outs'><span style='--c:"+C.allow+"'>通す<b>"+t.allow+"</b></span><span style='--c:"+C.ask+"'>確認<b>"+t.ask+"</b></span><span style='--c:"+C.deny+"'>止める<b>"+t.deny+"</b></span></div>";
+}
+let projHTML="";
+let tickKey = "";
+async function loadTicker(){
+  let items = [];
+  try { items = await (await fetch("/api/ticker")).json(); } catch(e) { return; }
+  const key = JSON.stringify(items); if (key === tickKey) return; tickKey = key;
+  const TAG = {touched:"触れた可能性", deny:"止めた", ask:"確認"};
+  const one = items.length ? items.map(i => "<span class='it "+i.d+"'><time>"+esc(i.t)+"</time><b>"+TAG[i.d]+"</b>"+esc(i.text)+"</span>").join("")
+    : "<span class='it ok'><b>異常なし</b>触れた可能性・止めた操作・確認の記録はありません。見張り中です。</span>";
+  const tr = $("track"); tr.innerHTML = one + one;
+  $("ticker").className = items.some(i => i.d === "touched") ? "alert" : "";
+  $("ticker").querySelector(".lab").textContent = items.some(i => i.d === "touched") ? "ALERT" : "LIVE";
+  const w = tr.scrollWidth / 2; tr.style.setProperty("--dur", Math.max(25, w / 75) + "s");
+}
+async function resetView(){
+  if (!confirm("画面の表示をゼロに戻します（記録は消えません）。よろしいですか？")) return;
+  await fetch("/api/reset-view", {method:"POST", headers:{"X-LG":"1"}});
+  sel=null; load();
+}
+async function act2(what, root, sig){
+  const r = await (await fetch("/api/"+what+"?root="+root+"&sig="+sig, {method:"POST", headers:{"X-LG":"1"}})).json();
+  if (r.cancelled) alert("Mac のダイアログで『やめる』が選ばれたため、何も変えていません。");
+  load();
+}
+async function act(what, id){
+  const r = await (await fetch("/api/"+what+"?id="+id, {method:"POST", headers:{"X-LG":"1"}})).json();
+  if (r.cancelled) alert("Mac のダイアログで『やめる』が選ばれたため、何も変えていません。");
+  load();
+}
+function showProjects(){ sel=null; $("dtitle").textContent="登録中のプロジェクト"; $("detail").innerHTML=projHTML; }
+function showDetail(r){
+  $("dtitle").textContent="選んだ判定の詳細";
+  sel = r.ts + r.input;
+  $("detail").innerHTML =
+    "<span class='tag "+esc(r.decision)+"'>"+(label[r.decision]||esc(r.decision))+"</span> <span class='muted'>"+esc((r.ts||"").slice(0,19).replace("T"," "))+"</span>"+
+    "<div class='k'>どの作業か</div><div class='v'><b>"+esc(r.work||"–")+"</b>"+(r.cwd?" <span class='muted mono'>"+esc(r.cwd)+"</span>":"")+"</div>"+
+    "<div class='k'>ツール / プロジェクト</div><div class='v'>"+esc(toolJa(r.tool))+" / "+esc(r.project||"–")+"</div>"+
+    "<div class='k'>操作</div><div class='v mono'>"+esc(r.input)+"</div>"+
+    "<div class='k'>理由</div><div class='v'>"+esc(r.reason||"（理由なし）")+"</div>"+
+    "<div class='k'>決めたもの</div><div class='v'>"+esc(r.rule&&r.rule!=="none"?r.rule+" / ":"")+esc(r.engine||"")+(r.llm_ms?"（"+r.llm_ms+" ms）":"")+"</div>";
+  renderList();
+}
+async function load(){
+  try{
+    const s = await (await fetch("/api/summary")).json();
+    $("dot").className = "dot";
+    $("status").textContent = (s.remote ? "リモート閲覧（要約のみ）・" : "") + "常駐中・稼働 " + Math.floor(s.uptime_s/60) + " 分" + (s.memory_mb ? "・メモリ約 " + s.memory_mb + " MB" : "");
+    const pad = n => String(n).padStart(3,"0");
+    for (const k of ["allow","ask","deny"]) $("c-"+k).textContent = pad(s.today[k]);
+    $("c-touched").textContent = pad(s.touched_recent.length);
+    const H = s.health || {total:0, ok:0, missing:[]}, he = $("hk");
+    he.className = "llm " + (H.total && H.ok === H.total ? "on" : "off");
+    he.title = H.total ? (H.ok === H.total ? "すべての Claude Code の設定に、見張りのフックが入っています" : "フックが入っていない設定があります（"+(H.missing||[]).join("、")+"）。leakguard doctor で確認できます") : "";
+    he.innerHTML = H.total ? "<span class='ld'></span>フック <b>"+H.ok+"/"+H.total+"</b>" : "";
+    const M = s.mirror || {}, me = $("mr");
+    if (!M.configured) { me.className="llm none"; me.title="記録の サーバー への更新（バックアップ）は未設定です（leakguard mirror-setup）"; me.innerHTML="<span class='ld'></span>更新 <b>未設定</b>"; }
+    else { const okm = !M.error && M.ago_s !== null && M.ago_s < 600; me.className = "llm " + (okm ? "on" : "off");
+      me.title = okm ? "判定の記録を サーバー に更新しています（バックアップ）（鎖の先頭 "+(M.head||"")+"）" : "サーバー への更新が遅れています。接続を確認してください";
+      me.innerHTML = "<span class='ld'></span>更新 <b>"+(M.ago_s===null ? "待機中" : okm ? (M.ago_s<90 ? "いま" : Math.round(M.ago_s/60)+"分前") : "遅れ")+"</b>"; }
+    const L = s.llm || {}, le = $("llm");
+    le.className = "llm " + (!L.enabled ? "none" : L.reachable ? "on" : "off");
+    le.title = !L.enabled ? "ローカル LLM は使わず、規則だけで判定しています" : (L.reachable ? "接続できています（判定が曖昧なときだけ使います）" : "接続できません。曖昧な操作は「確認」になります");
+    le.innerHTML = "<span class='ld'></span>LLM <b>"+esc(L.enabled ? L.label : "未使用（規則のみ）")+"</b>"+(L.enabled ? (L.reachable ? "・稼働中" : "・接続できません") : "");
+    const b = $("banner"), t = s.today;
+    if (s.touched_recent.length){ b.className="touch"; b.innerHTML="<i class='sweep'></i>"+"触れた可能性が "+s.touched_recent.length+" 件あります <small>右の「触れた」で確認してください</small>"; }
+    else if (t.deny>0){ b.className="deny"; b.innerHTML="<i class='sweep'></i>"+"今日 "+t.deny+" 件を止めました <small>データへの操作を、実行前に防ぎました</small>"; }
+    else if (t.ask>0){ b.className="ask"; b.innerHTML="<i class='sweep'></i>"+"今日 "+t.ask+" 件を確認しました <small>止めたものはありません</small>"; }
+    else { b.className=""; b.innerHTML="<i class='sweep'></i>"+"見張り中 <small>今日、止めたものも確認したものもありません</small>"; }
+    const a = $("alert");
+    if (s.touched_recent.length){ a.className="show"; a.textContent = "⚠ 保護対象のパスが出力に出ていました（直近 "+s.touched_recent.length+" 件）。「触れた」で確認してください。"; }
+    else a.className="";
+    projHTML = s.projects.length ? s.projects.map(p =>
+      "<div class='proj'><b>"+esc(p.name)+"</b> <span class='muted'>保護 "+(p.protected_count ?? p.protected.length)+" 件・固定する手順 "+(p.procedure_count ?? p.procedure.length)+" 件</span></div>").join("")
+      : "<div class='muted'>まだ登録がありません。Claude Code で作業を始めると、プロジェクトを自動で見つけて、ここに候補を出します。</div>";
+    let sug = {suggest:[], exceptions:[]}; if (!s.remote) { try { sug = await (await fetch("/api/suggest")).json(); } catch(e) {} }
+    if (sug.suggest.length) projHTML += "<div class='sug'><div class='muted' style='margin-top:8px'>確認が多い操作（LLM が確認としたもの）</div>" +
+      sug.suggest.map(x => "<div class='sg'><span><b>"+esc(x.work)+"</b> <code>"+esc(x.sig)+"</code> ×"+x.n+"</span><button onclick=\"act2('allow-kind','"+encodeURIComponent(x.root)+"','"+encodeURIComponent(x.sig)+"')\">確認を出さない…</button></div>").join("") + "</div>";
+    if (sug.exceptions.length) projHTML += "<div class='sug'><div class='muted' style='margin-top:8px'>確認を出さない例外</div>" +
+      sug.exceptions.map(x => "<div class='sg'><span><b>"+esc(x.work)+"</b> <code>"+esc(x.sig)+"</code></span><button onclick=\"act2('remove-exception','"+encodeURIComponent(x.root)+"','"+encodeURIComponent(x.sig)+"')\">取り消す…</button></div>").join("") + "</div>";
+    let disc = []; if (!s.remote) { try { disc = await (await fetch("/api/discovery")).json(); } catch(e) {} }
+    const pend = disc.filter(d => d.status==="pending");
+    $("flowpanel").style.display = pend.length ? "none" : "";
+    if (pend.length) {
+      b.className="ask"; b.innerHTML="<i class='sweep'></i>"+"保護の候補が "+pend.length+" 件あります <small>右の「候補」で、登録するボタンを押してください（それまでも確認は出ます）</small>";
+      projHTML = pend.map(d => "<div class='cand'><b>"+esc(d.name)+"</b><div class='muted'>保護する場所（フォルダ名から自動で見つけたもの）</div><ul>"+
+        d.candidates.map(c => "<li><code>"+esc(c)+"</code></li>").join("")+"</ul>"+
+        "<button class='ok' onclick=\"act('approve','"+d.id+"')\">登録する（保護を始める）</button> "+
+        "<button class='no' onclick=\"act('decline','"+d.id+"')\">保護しない…</button></div>").join("") + projHTML;
+    }
+    if (!sel) { $("dtitle").textContent=pend.length?"保護の候補":"登録中のプロジェクト"; $("detail").innerHTML=projHTML; }
+    loadTicker();
+    try { const st = await (await fetch("/api/stats")).json(); drawBars(st.hours); drawDonut(s.today, s.touched_recent.length); drawFlow(s.today, st.engines); } catch(e) {}
+    $("foot").textContent = s.config_errors.length ? "⚠ 読めない登録ファイルが "+s.config_errors.length+" 件あります" : "v"+s.version+"・自動検出・承認はこの画面から";
+    rows = await (await fetch("/api/decisions?limit="+Math.max(fitCount(),4)+(filter?"&decision="+filter:""))).json();
+    renderList();
+  }catch(e){ $("dot").className="dot off"; $("status").textContent="接続できません"; $("banner").className="off"; $("banner").innerHTML="<i class='sweep'></i>接続できません（見張り番が止まっている可能性）"; }
+}
+$("chips").addEventListener("click", e => { if(e.target.dataset.f===undefined) return; filter = e.target.dataset.f;
+  document.querySelectorAll("#chips button").forEach(b=>b.classList.toggle("on", b===e.target)); sel=null; load(); });
+$("list").addEventListener("click", e => { const row = e.target.closest(".row"); if(row) showDetail(rows[+row.dataset.i]); });
+$("dtitle").addEventListener("click", () => { if (sel) { showProjects(); renderList(); } });
+window.addEventListener("resize", () => { renderList(); load(); });
+const tick = () => { const d=new Date(), z=n=>String(n).padStart(2,"0"); $("clock").textContent = d.getFullYear()+"."+z(d.getMonth()+1)+"."+z(d.getDate())+" "+z(d.getHours())+":"+z(d.getMinutes())+":"+z(d.getSeconds()); };
+tick(); setInterval(tick, 1000);
+load(); setInterval(load, 3000);
+</script>
+</body>
+</html>

@@ -1,0 +1,299 @@
+#!/usr/bin/env python3
+"""leakvault: 本番の1回だけ、金庫（leakvault グループ）の権限でコマンドを動かす。
+
+  leakvault run <project> [--dry-run] -- <command> [args...]
+  leakvault status <project>
+  leakvault reset <project>          # やり直しを許す。sudo のパスワードと対話の確認が必要
+
+root が持つ設定 /etc/leakvault/<project>.json だけを信頼する（作業ユーザーが書き換えられる
+.leakguard.yml やリポジトリの git 設定は信頼しない）。実行は次の条件をすべて満たしたときだけ:
+  1. LOCK.sha256 に書かれた「固定する手順」の sha256 が、作業ツリーのファイルと一致する
+  2. 同じ LOCK.sha256 と手順ファイルが、設定した GitHub（リモート）の先頭にも同じ内容で存在する
+  3. このプロジェクトでまだ1回も実行していない（最初の実行の記録がない）
+  4. 実行するコマンドの引数に、固定した手順のファイルが含まれている
+実行は引数列のまま（シェルを通さない）。データは読み取り専用（グループ権限は r-x）。
+"""
+import hashlib
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+TEST = os.environ.get("LEAKVAULT_TEST_MODE") == "1" and os.geteuid() != 0
+PREFIX = os.environ.get("LEAKVAULT_PREFIX", "") if TEST else ""
+ETC = PREFIX + "/etc/leakvault"
+STATE = PREFIX + "/var/lib/leakvault"
+LOGDIR = PREFIX + "/var/log/leakvault"
+GIT = "/usr/bin/git" if os.path.exists("/usr/bin/git") else shutil.which("git") or "git"
+NAME_RX = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+
+
+class Refuse(Exception):
+    pass
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def load_conf(project):
+    if not NAME_RX.match(project):
+        raise Refuse("プロジェクト名が不正です。")
+    path = os.path.join(ETC, project + ".json")
+    try:
+        with open(path, encoding="utf-8") as f:
+            conf = json.load(f)
+    except (OSError, ValueError):
+        raise Refuse("設定 %s を読めません。leakvault-admin add-project で登録してください。" % path)
+    if not TEST and os.stat(path).st_uid != 0:
+        raise Refuse("設定ファイルの持ち主が root ではありません。")
+    for k in ("repo", "remote_url", "branch", "lock_file", "procedure"):
+        if k not in conf:
+            raise Refuse("設定に %s がありません。" % k)
+    conf.setdefault("group", "leakvault")
+    conf.setdefault("ssh_command", "")
+    return conf
+
+
+def parse_lock(text):
+    out = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = re.match(r"^([0-9a-f]{64})\s+\*?(.+)$", line)
+        if not m:
+            raise Refuse("LOCK.sha256 の形式が不正です: %r" % line[:60])
+        rel = os.path.normpath(m.group(2))
+        if rel.startswith("..") or os.path.isabs(rel):
+            raise Refuse("LOCK.sha256 に不正なパスがあります。")
+        out[rel] = m.group(1)
+    return out
+
+
+def _git(args, cwd, env_extra=None, timeout=90):
+    env = {"PATH": "/usr/bin:/bin:/usr/local/bin", "HOME": cwd, "LANG": "C",
+           "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null",
+           "GIT_TERMINAL_PROMPT": "0"}
+    env.update(env_extra or {})
+    return subprocess.run([GIT] + args, cwd=cwd, env=env, capture_output=True, timeout=timeout)
+
+
+def check_lock(conf):
+    """条件 1・2。満たさなければ Refuse。通れば {"remote_commit": ..., "hashes": {...}} を返す。"""
+    repo = os.path.realpath(conf["repo"])
+    if not os.path.isdir(repo):
+        raise Refuse("リポジトリ %s がありません。" % repo)
+    lock_path = os.path.join(repo, conf["lock_file"])
+    try:
+        with open(lock_path, "rb") as f:
+            lock_bytes = f.read()
+    except OSError:
+        raise Refuse("%s がありません。先に leakguard lock で作成し、コミットして push してください。"
+                     % conf["lock_file"])
+    lock = parse_lock(lock_bytes.decode("utf-8", "replace"))
+    want = {os.path.normpath(p) for p in conf["procedure"]}
+    if set(lock) != want:
+        raise Refuse("LOCK.sha256 の対象が、登録された手順ファイルと一致しません。")
+    hashes = {}
+    for rel, expect in lock.items():
+        full = os.path.realpath(os.path.join(repo, rel))
+        if not full.startswith(repo + os.sep) or not os.path.isfile(full):
+            raise Refuse("手順ファイル %s がリポジトリ内の通常ファイルではありません。" % rel)
+        got = sha256_file(full)
+        if got != expect:
+            raise Refuse("手順ファイル %s の sha256 が LOCK.sha256 と一致しません（固定したあとに変更されています）。" % rel)
+        hashes[rel] = got
+    # --- リモート（GitHub）の先頭に、同じ内容があるか。リポジトリの git 設定は使わない ---
+    tmp = tempfile.mkdtemp(prefix="leakvault_")
+    try:
+        _git(["init", "--bare", "-q", tmp], tmp)
+        extra = {"GIT_SSH_COMMAND": conf["ssh_command"]} if conf.get("ssh_command") else {}
+        r = _git(["fetch", "-q", "--depth=1", conf["remote_url"], conf["branch"]], tmp, extra)
+        if r.returncode != 0:
+            raise Refuse("リモートに接続できず、push 済みか確認できません（確認できないときは実行しません）: %s"
+                         % r.stderr.decode("utf-8", "replace").strip()[:200])
+        rc = _git(["rev-parse", "FETCH_HEAD"], tmp)
+        commit = rc.stdout.decode().strip()
+
+        def remote_blob(rel):
+            b = _git(["cat-file", "blob", "FETCH_HEAD:" + rel], tmp)
+            return b.stdout if b.returncode == 0 else None
+
+        if remote_blob(conf["lock_file"]) != lock_bytes:
+            raise Refuse("LOCK.sha256 がまだ GitHub に push されていません（または内容が異なります）。")
+        for rel, expect in lock.items():
+            blob = remote_blob(rel)
+            if blob is None or hashlib.sha256(blob).hexdigest() != expect:
+                raise Refuse("手順ファイル %s が、GitHub 上では固定した内容と異なります（push されていません）。" % rel)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    return {"remote_commit": commit, "hashes": hashes}
+
+
+def used_path(project):
+    return os.path.join(STATE, project, "used.json")
+
+
+def log_event(project, rec):
+    try:
+        os.makedirs(LOGDIR, exist_ok=True)
+        rec = dict(rec, ts=time.strftime("%Y-%m-%dT%H:%M:%S%z"), project=project)
+        fd = os.open(os.path.join(LOGDIR, project + ".jsonl"), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def caller():
+    if TEST:
+        name = os.environ.get("LEAKVAULT_TEST_USER") or pwd.getpwuid(os.getuid()).pw_name
+        return pwd.getpwnam(name)
+    uid = os.environ.get("SUDO_UID")
+    if os.geteuid() != 0 or not uid or uid == "0":
+        raise Refuse("sudo 経由で、作業ユーザーとして呼んでください。")
+    return pwd.getpwuid(int(uid))
+
+
+def procedure_in_argv(conf, argv, cwd):
+    repo = os.path.realpath(conf["repo"])
+    targets = {os.path.realpath(os.path.join(repo, p)) for p in conf["procedure"]}
+    for a in argv:
+        for base in (cwd, repo):
+            cand = os.path.realpath(a if os.path.isabs(a) else os.path.join(base, a))
+            if cand in targets:
+                return True
+    return False
+
+
+def cmd_run(project, argv, dry):
+    conf = load_conf(project)
+    pw = caller()
+    if not argv:
+        raise Refuse("実行するコマンドがありません。")
+    cwd = os.getcwd()
+    if os.path.exists(used_path(project)):
+        raise Refuse("このプロジェクトは、すでに本番の1回を実行済みです（2回目は実行しません）。"
+                     "やり直しが必要なら、ユーザーご自身が `sudo leakvault reset %s` を実行してください。" % project)
+    if not procedure_in_argv(conf, argv, cwd):
+        raise Refuse("コマンドの引数に、固定した手順のファイルが含まれていません。")
+    info = check_lock(conf)
+    if dry:
+        print("OK: 条件をすべて満たしています（予行。実行も記録もしていません）。リモートの先頭: %s" % info["remote_commit"][:12])
+        return 0
+    # 「1回」の権利を原子的に取る（同時に2つ起動しても片方だけ）
+    os.makedirs(os.path.dirname(used_path(project)), exist_ok=True)
+    try:
+        fd = os.open(used_path(project), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+    except FileExistsError:
+        raise Refuse("すでに実行済みです（同時実行を検出）。")
+    rec = {"event": "start", "user": pw.pw_name, "argv": argv, "cwd": cwd,
+           "remote_commit": info["remote_commit"], "sha256": info["hashes"]}
+    os.write(fd, (json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8"))
+    os.fsync(fd)
+    os.close(fd)
+    log_event(project, rec)
+
+    group = conf["group"]
+    vault_gid = None
+    if not TEST:
+        import grp
+        vault_gid = grp.getgrnam(group).gr_gid
+
+    def drop():
+        if TEST:
+            return
+        gids = set(os.getgrouplist(pw.pw_name, pw.pw_gid)) | {vault_gid}
+        os.setgroups(sorted(gids))
+        os.setgid(pw.pw_gid)
+        os.setuid(pw.pw_uid)
+
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SUDO_", "LD_", "DYLD_"))}
+    env.update({"HOME": pw.pw_dir, "USER": pw.pw_name, "LOGNAME": pw.pw_name})
+    try:
+        code = subprocess.call(argv, preexec_fn=drop, cwd=cwd, env=env)
+    except OSError as e:
+        code = 127
+        print("実行できませんでした: %s" % e, file=sys.stderr)
+    # 実行中に手順ファイルが書き換えられていないか（記録のみ）
+    changed = []
+    repo = os.path.realpath(conf["repo"])
+    for rel, h in info["hashes"].items():
+        try:
+            if sha256_file(os.path.join(repo, rel)) != h:
+                changed.append(rel)
+        except OSError:
+            changed.append(rel)
+    log_event(project, {"event": "end", "exit_code": code, "procedure_changed_during_run": changed})
+    return code
+
+
+def cmd_status(project):
+    conf = load_conf(project)
+    used = os.path.exists(used_path(project))
+    print("プロジェクト: %s / 本番の1回: %s" % (project, "実行済み" if used else "未実行"))
+    if used:
+        with open(used_path(project), encoding="utf-8") as f:
+            first = json.loads(f.readline())
+        print("  実行者: %s / コマンド: %s" % (first.get("user"), " ".join(first.get("argv", []))[:120]))
+    try:
+        info = check_lock(conf)
+        print("固定の確認: OK（リモートの先頭 %s）" % info["remote_commit"][:12])
+    except Refuse as e:
+        print("固定の確認: NG — %s" % e)
+    return 0
+
+
+def cmd_reset(project):
+    load_conf(project)
+    if not TEST and (os.geteuid() != 0 or not sys.stdin.isatty()):
+        raise Refuse("reset は、ユーザーご自身が端末で `sudo leakvault reset` を実行してください。")
+    if not os.path.exists(used_path(project)):
+        print("まだ実行していないので、やり直しは不要です。")
+        return 0
+    if not TEST:
+        typed = input("やり直しを許すと、本番の1回をもう一度実行できます。続けるにはプロジェクト名「%s」を入力: " % project)
+        if typed.strip() != project:
+            raise Refuse("確認の入力が一致しませんでした。")
+    dst = used_path(project) + "." + time.strftime("%Y%m%d-%H%M%S")
+    os.rename(used_path(project), dst)       # 記録は消さずに退避する
+    log_event(project, {"event": "reset", "archived_as": os.path.basename(dst)})
+    print("やり直しを許しました（これまでの記録は %s に退避済み）。" % os.path.basename(dst))
+    return 0
+
+
+def main(argv):
+    try:
+        if len(argv) >= 2 and argv[0] == "run":
+            rest = argv[2:]
+            dry = False
+            if rest and rest[0] == "--dry-run":
+                dry, rest = True, rest[1:]
+            if not rest or rest[0] != "--":
+                raise Refuse("使い方: leakvault run <project> [--dry-run] -- <command> ...")
+            return cmd_run(argv[1], rest[1:], dry)
+        if len(argv) == 2 and argv[0] == "status":
+            return cmd_status(argv[1])
+        if len(argv) == 2 and argv[0] == "reset":
+            return cmd_reset(argv[1])
+        print(__doc__)
+        return 2
+    except Refuse as e:
+        print("leakvault: 実行しません — %s" % e, file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

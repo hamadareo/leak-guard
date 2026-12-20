@@ -1,0 +1,345 @@
+#!/usr/bin/env python3
+"""leakvault-admin: 金庫の導入・登録・データ移動。root で、ユーザーご自身が実行する。
+
+既定は予行（何も変えず、やることを表示するだけ）。実際に行うには --apply を付ける。
+
+  leakvault-admin install     --user <作業ユーザー> [--apply]
+  leakvault-admin add-project <project> --repo <作業ツリー> --remote-url <URL> [--branch main]
+                              [--ssh-key <秘密鍵> --known-hosts <ファイル>] [--apply]
+  leakvault-admin ingest      <project> <移動元フォルダ> <金庫内の名前> [--apply]
+  leakvault-admin undo-ingest <project> <金庫内の名前> [--apply]
+  leakvault-admin uninstall   [--apply]       # 金庫のデータ・ログは消さない
+
+データには「同じディスク内の mv（名前の付け替え）」と、持ち主・権限の変更しかしない。
+中身を開く・読む・数えることはしない。別のディスクにある場合は移動を断る（docs/vault-setup.md 参照）。
+作業ユーザーを leakvault グループに入れることは、決してしない。
+"""
+import json
+import os
+import pwd
+import re
+import shutil
+import subprocess
+import sys
+
+TEST = os.environ.get("LEAKVAULT_TEST_MODE") == "1" and os.geteuid() != 0
+PREFIX = os.environ.get("LEAKVAULT_PREFIX", "") if TEST else ""
+ETC = PREFIX + "/etc/leakvault"
+STATE = PREFIX + "/var/lib/leakvault"
+LOGDIR = PREFIX + "/var/log/leakvault"
+VAULT_DEFAULT = PREFIX + "/srv/leakvault"
+SBIN = PREFIX + "/usr/local/sbin"
+LIBDIR = PREFIX + "/usr/local/lib/leakvault"      # root だけが書ける場所。root で動くコードは、ここの部品だけを読む
+SUDOERS = PREFIX + "/etc/sudoers.d/leakvault"
+GROUP = "leakvault"
+HERE = os.path.dirname(os.path.abspath(__file__))
+NAME_RX = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+FORBIDDEN_SRC = {"/", "/usr", "/etc", "/var", "/home", "/Users", "/srv", "/opt", "/bin", "/sbin", "/lib", "/root"}
+
+
+def _load_vault_root():
+    """金庫の置き場所。install --vault-root で決めた値を、root のファイル /etc/leakvault/admin.json から読む。"""
+    try:
+        with open(os.path.join(ETC, "admin.json"), encoding="utf-8") as f:
+            v = json.load(f).get("vault_root")
+        if v and os.path.isabs(v):
+            return PREFIX + os.path.normpath(v)
+    except (OSError, ValueError):
+        pass
+    return VAULT_DEFAULT
+
+
+VAULT = _load_vault_root()
+
+
+class Stop(Exception):
+    pass
+
+
+class Runner:
+    def __init__(self, apply):
+        self.apply = apply
+
+    def say(self, msg):
+        print(("実行: " if self.apply else "予行: ") + msg)
+
+    def sh(self, args):
+        self.say(" ".join(args))
+        if not self.apply:
+            return
+        if TEST:
+            if args[:2] == ["install", "-d"]:       # テストモードでは、フォルダ作成だけ本当に行う
+                os.makedirs(args[-1], exist_ok=True)
+            return
+        subprocess.run(args, check=True)
+
+
+def need_root(apply):
+    if apply and not TEST and os.geteuid() != 0:
+        raise Stop("--apply は root（sudo）で実行してください。")
+
+
+def parse(argv):
+    opts, pos, i = {}, [], 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--apply":
+            opts["apply"] = True
+        elif a.startswith("--") and i + 1 < len(argv):
+            opts[a[2:]] = argv[i + 1]
+            i += 1
+        else:
+            pos.append(a)
+        i += 1
+    return opts, pos
+
+
+def group_exists():
+    import grp
+    try:
+        grp.getgrnam(GROUP)
+        return True
+    except KeyError:
+        return False
+
+
+def cmd_install(opts):
+    user = opts.get("user")
+    if not user or not NAME_RX.match(user):
+        raise Stop("--user に、作業ユーザー名を指定してください。")
+    run = Runner(opts.get("apply"))
+    need_root(run.apply)
+    if user == "root":
+        raise Stop("作業ユーザーに root は指定できません。")
+    global VAULT
+    vr = opts.get("vault-root")
+    if vr:
+        vr = os.path.normpath(PREFIX + vr if PREFIX and not vr.startswith(PREFIX) else vr)
+        base = vr[len(PREFIX):] if PREFIX else vr
+        if not os.path.isabs(base) or base in FORBIDDEN_SRC or base.count(os.sep) < 2 or ".." in base.split("/"):
+            raise Stop("--vault-root は、/data/leakvault のような、2階層以上の絶対パスにしてください（%s は不可）。" % vr)
+        parent = os.path.dirname(vr)
+        if not os.path.isdir(parent):
+            raise Stop("--vault-root の親フォルダ（%s）がありません。" % parent)
+        if os.path.islink(vr):
+            raise Stop("--vault-root がシンボリックリンクです。実体のフォルダを指定してください。")
+        VAULT = vr
+    elif VAULT != VAULT_DEFAULT:
+        pass          # すでに決めた置き場所を使う
+    print("%s金庫の置き場所: %s（データを入れる元と同じディスクにしてください。別のディスクには mv できません）"
+          % ("" if run.apply else "予行: ", VAULT))
+    if not TEST and not group_exists():
+        run.sh(["groupadd", "--system", GROUP])
+    for d, mode in ((ETC, "0755"), (STATE, "0755"), (LOGDIR, "0755"), (VAULT, "0750")):
+        run.sh(["install", "-d", "-o", "root", "-g", GROUP if d == VAULT else "root", "-m", mode, d])
+    if run.apply and (vr or VAULT != VAULT_DEFAULT):
+        with open(os.path.join(ETC, "admin.json"), "w", encoding="utf-8") as f:
+            json.dump({"vault_root": VAULT[len(PREFIX):] if PREFIX else VAULT}, f)
+        os.chmod(os.path.join(ETC, "admin.json"), 0o644)
+    run.sh(["install", "-o", "root", "-g", "root", "-m", "0755", os.path.join(HERE, "leakvault"),
+            os.path.join(SBIN, "leakvault")])
+    run.sh(["install", "-o", "root", "-g", "root", "-m", "0755", os.path.join(HERE, "leakvault-admin"),
+            os.path.join(SBIN, "leakvault-admin")])
+    pkg = os.path.join(os.path.dirname(HERE), "leakguard")
+    run.sh(["install", "-d", "-o", "root", "-g", "root", "-m", "0755", LIBDIR])
+    run.sh(["install", "-d", "-o", "root", "-g", "root", "-m", "0755", os.path.join(LIBDIR, "leakguard")])
+    for fn in ("__init__.py", "miniyaml.py"):
+        run.sh(["install", "-o", "root", "-g", "root", "-m", "0644", os.path.join(pkg, fn),
+                os.path.join(LIBDIR, "leakguard", fn)])
+    with open(os.path.join(HERE, "leakvault.sudoers.tmpl"), encoding="utf-8") as f:
+        text = f.read().replace("@USER@", user).replace("@SBIN@", "/usr/local/sbin")
+    tmp = os.path.join(PREFIX + "/tmp" if PREFIX else "/tmp", "leakvault.sudoers.new")
+    run.say("sudoers を一時ファイル %s に書き、visudo -cf で文法を検査してから配置します:\n%s" % (tmp, text))
+    if run.apply and not TEST:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        subprocess.run(["visudo", "-cf", tmp], check=True)       # 文法エラーなら、ここで止まる
+        subprocess.run(["install", "-o", "root", "-g", "root", "-m", "0440", tmp, SUDOERS], check=True)
+        os.unlink(tmp)
+    print("\n完了後の確認: ユーザー %s は %s グループに入っていません（入れてはいけません）。" % (user, GROUP))
+    return 0
+
+
+def cmd_add_project(opts, pos):
+    if len(pos) != 1 or not NAME_RX.match(pos[0]):
+        raise Stop("使い方: add-project <project> --repo <作業ツリー> --remote-url <URL>")
+    project = pos[0]
+    for k in ("repo", "remote-url"):
+        if k not in opts:
+            raise Stop("--%s が必要です。" % k)
+    repo = os.path.realpath(opts["repo"])
+    yml = os.path.join(repo, ".leakguard.yml")
+    if not os.path.isfile(yml):
+        raise Stop("%s がありません。" % yml)
+    if TEST:
+        sys.path.insert(0, os.path.dirname(HERE))
+    else:
+        # root で動くので、書き換えられる場所からは読まない。root 所有で、他者に書けない場所だけを使う。
+        for d in (LIBDIR, os.path.join(LIBDIR, "leakguard")):
+            try:
+                st = os.stat(d)
+            except OSError:
+                raise Stop("%s がありません。先に install --apply を実行してください。" % d)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                raise Stop("%s が、root 所有でない、または他者に書ける状態です。安全のため、使いません。" % d)
+        sys.path.insert(0, LIBDIR)
+    from leakguard import miniyaml
+    with open(yml, encoding="utf-8") as f:
+        data = miniyaml.loads(f.read())
+    procedure = [os.path.normpath(str(p)) for p in (data.get("procedure") or [])]
+    if not procedure or any(p.startswith("..") or os.path.isabs(p) for p in procedure):
+        raise Stop(".leakguard.yml の procedure（固定する手順）が空か、不正なパスを含みます。")
+    ssh = ""
+    if opts.get("ssh-key"):
+        kh = opts.get("known-hosts")
+        if not kh:
+            raise Stop("--ssh-key には --known-hosts も指定してください。")
+        ssh = ("ssh -i %s -o IdentitiesOnly=yes -o UserKnownHostsFile=%s -o StrictHostKeyChecking=yes "
+               "-o BatchMode=yes -F /dev/null" % (opts["ssh-key"], kh))
+    conf = {"repo": repo, "remote_url": opts["remote-url"], "branch": opts.get("branch", "main"),
+            "lock_file": "LOCK.sha256", "procedure": procedure, "group": GROUP, "ssh_command": ssh}
+    run = Runner(opts.get("apply"))
+    need_root(run.apply)
+    print("登録する内容（root 専用の設定として保存します。固定する手順は今ここで確定します）:")
+    print(json.dumps(conf, ensure_ascii=False, indent=2))
+    path = os.path.join(ETC, project + ".json")
+    run.say("%s に書き込み（root:root 0644）" % path)
+    run.sh(["install", "-d", "-o", "root", "-g", GROUP, "-m", "0750", os.path.join(VAULT, project)])
+    if run.apply:
+        os.makedirs(ETC, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(conf, f, ensure_ascii=False, indent=2)
+        if not TEST:
+            os.chmod(path, 0o644)
+    return 0
+
+
+def _safe_src(src):
+    if os.path.islink(src):
+        raise Stop("移動元がシンボリックリンクです。実体のフォルダを指定してください。")
+    real = os.path.realpath(src)
+    if not os.path.isdir(real):
+        raise Stop("移動元 %s がフォルダではありません。" % src)
+    if real in FORBIDDEN_SRC or real.count(os.sep) < 2 or real.startswith(VAULT + os.sep) or real == VAULT:
+        raise Stop("移動元 %s は、移動できない場所です。" % real)
+    return real
+
+
+def cmd_ingest(opts, pos):
+    if len(pos) != 3 or not NAME_RX.match(pos[0]) or not NAME_RX.match(pos[2]):
+        raise Stop("使い方: ingest <project> <移動元フォルダ> <金庫内の名前>")
+    project, src, name = pos
+    src = _safe_src(src)
+    pdir = os.path.join(VAULT, project)
+    if not os.path.isdir(pdir):
+        raise Stop("%s がありません。先に add-project を実行してください。" % pdir)
+    dst = os.path.join(pdir, name)
+    if os.path.exists(dst):
+        raise Stop("%s はすでにあります（上書きしません）。" % dst)
+    if os.stat(src).st_dev != os.stat(pdir).st_dev:
+        raise Stop("移動元と金庫が別のディスクにあります。この方法（mv）では安全に移せないので断ります。"
+                   "docs/vault-setup.md の「別のディスクの場合」に従ってください。")
+    run = Runner(opts.get("apply"))
+    need_root(run.apply)
+    run.say("%s → %s へ mv（同じディスク内の名前の付け替え。コピーも削除もしない）" % (src, dst))
+    run.say("持ち主を root:%s、権限をフォルダ 0750・ファイル 0640 に変更（元の持ち主と権限は %s に保存）"
+            % (GROUP, os.path.join(ETC, project + "." + name + ".modes.json")))
+    if not run.apply:
+        return 0
+    modes_path = os.path.join(ETC, project + "." + name + ".modes.json")
+    gid = os.getgid() if TEST else __import__("grp").getgrnam(GROUP).gr_gid
+    uid = os.getuid() if TEST else 0
+    # 1) 元の持ち主・権限を、変更の前に保存する（元に戻すため）。中身は読まない。
+    saved = {"src": src, "entries": {}}
+    for root, dirs, files in os.walk(src, followlinks=False):
+        for n in ["."] + dirs + files:
+            p = root if n == "." else os.path.join(root, n)
+            st = os.lstat(p)
+            saved["entries"][os.path.relpath(p, src)] = [st.st_uid, st.st_gid, st.st_mode & 0o7777]
+    os.makedirs(ETC, exist_ok=True)
+    with open(modes_path, "w", encoding="utf-8") as f:
+        json.dump(saved, f)
+    os.chmod(modes_path, 0o600)
+    # 2) 名前の付け替え（原子的。途中の状態はない）
+    os.rename(src, dst)
+    # 3) 持ち主と権限（シンボリックリンクはたどらない）
+    for root, dirs, files in os.walk(dst, followlinks=False):
+        for n in ["."] + dirs + files:
+            p = root if n == "." else os.path.join(root, n)
+            if os.path.islink(p):
+                os.lchown(p, uid, gid)
+                continue
+            os.chown(p, uid, gid)
+            os.chmod(p, 0o750 if os.path.isdir(p) else 0o640)
+    print("移動しました: %s。元に戻すときは undo-ingest %s %s --apply" % (dst, project, name))
+    return 0
+
+
+def cmd_undo_ingest(opts, pos):
+    if len(pos) != 2:
+        raise Stop("使い方: undo-ingest <project> <金庫内の名前>")
+    project, name = pos
+    modes_path = os.path.join(ETC, project + "." + name + ".modes.json")
+    try:
+        with open(modes_path, encoding="utf-8") as f:
+            saved = json.load(f)
+    except (OSError, ValueError):
+        raise Stop("%s を読めません。元の情報がないので、自動では戻しません。" % modes_path)
+    dst = os.path.join(VAULT, project, name)
+    src = saved["src"]
+    if not os.path.isdir(dst):
+        raise Stop("%s がありません。" % dst)
+    if os.path.exists(src):
+        raise Stop("元の場所 %s にすでに何かあります（上書きしません）。" % src)
+    run = Runner(opts.get("apply"))
+    need_root(run.apply)
+    run.say("%s の持ち主・権限を元に戻し、%s へ mv" % (dst, src))
+    if not run.apply:
+        return 0
+    for rel, (u, g, m) in saved["entries"].items():
+        p = dst if rel == "." else os.path.join(dst, rel)
+        if os.path.lexists(p):
+            if os.path.islink(p):
+                os.lchown(p, u, g)
+            else:
+                os.chown(p, u, g)
+                os.chmod(p, m)
+    os.rename(dst, src)
+    print("元に戻しました: %s" % src)
+    return 0
+
+
+def cmd_uninstall(opts):
+    run = Runner(opts.get("apply"))
+    need_root(run.apply)
+    for p in (SUDOERS, os.path.join(SBIN, "leakvault"), os.path.join(SBIN, "leakvault-admin")):
+        run.sh(["rm", "-f", p])
+    print("金庫のデータ（%s）、設定（%s）、ログ（%s）、%s グループは、消しません。" % (VAULT, ETC, LOGDIR, GROUP))
+    return 0
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help"):
+        print(__doc__)
+        return 2
+    cmd, (opts, pos) = argv[0], parse(argv[1:])
+    try:
+        if cmd == "install":
+            return cmd_install(opts)
+        if cmd == "add-project":
+            return cmd_add_project(opts, pos)
+        if cmd == "ingest":
+            return cmd_ingest(opts, pos)
+        if cmd == "undo-ingest":
+            return cmd_undo_ingest(opts, pos)
+        if cmd == "uninstall":
+            return cmd_uninstall(opts)
+        print(__doc__)
+        return 2
+    except Stop as e:
+        print("leakvault-admin: 実行しません — %s" % e, file=sys.stderr)
+        return 3
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

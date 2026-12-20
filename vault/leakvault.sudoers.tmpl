@@ -1,0 +1,10 @@
+# /etc/sudoers.d/leakvault（leakvault-admin install が、visudo -cf で検査してから配置する）
+#
+# 作業ユーザー @USER@ に許すのは、次の2つだけ。
+#   - 本番の1回と状態確認（パスワード不要。条件を満たさなければ、ラッパーが断る）
+#   - やり直し（reset）は、パスワードが必要（NOPASSWD にしない）。ユーザーご自身が端末で打つ。
+# 作業ユーザーを leakvault グループに入れてはいけない（入れると、金庫が普通に読めてしまう）。
+
+Defaults!@SBIN@/leakvault !requiretty
+@USER@ ALL=(root) NOPASSWD: @SBIN@/leakvault run *, @SBIN@/leakvault status *
+@USER@ ALL=(root) PASSWD: @SBIN@/leakvault reset *

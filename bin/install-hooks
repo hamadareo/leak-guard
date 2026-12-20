@@ -1,0 +1,49 @@
+#!/usr/bin/env python3
+"""Claude Code の設定ファイルに、見張りのフックを追加する（既にあれば何もしない）。
+使い方: install-hooks <settings.json> [--apply]    （既定は予行：差分を表示するだけ）
+バックアップ（<settings.json>.bak-leakguard-<日付>）を作り、PreToolUse / PostToolUse の2項目だけを追加する。"""
+import datetime, json, os, shutil, sys
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+ENTRIES = {"PreToolUse": "python3 %s/bin/leakguard hook" % HERE,
+           "PostToolUse": "python3 %s/bin/leakguard hook --post" % HERE}
+
+
+def main():
+    args = [a for a in sys.argv[1:] if not a.startswith("--")]
+    apply = "--apply" in sys.argv
+    if len(args) != 1:
+        sys.exit(__doc__)
+    path = os.path.realpath(args[0])
+    with open(path, encoding="utf-8") as f:
+        raw = f.read()
+    data = json.loads(raw)
+    hooks = data.setdefault("hooks", {})
+    added = []
+    for ev, cmd in ENTRIES.items():
+        lst = hooks.setdefault(ev, [])
+        if any("leakguard" in h.get("command", "") for e in lst for h in e.get("hooks", [])):
+            print("%s: すでにあります（変更なし）" % ev)
+            continue
+        lst.append({"matcher": "*", "hooks": [{"type": "command", "command": cmd, "timeout": 10}]})
+        added.append(ev)
+        print("%s: 追加する → %s" % (ev, cmd))
+    if not added:
+        return
+    indent = 2 if raw.startswith("{\n  \"") else None
+    new = json.dumps(data, ensure_ascii=False, indent=indent) + ("\n" if raw.endswith("\n") else "")
+    json.loads(new)
+    if not apply:
+        print("（予行です。実際に書くには --apply を付けます）")
+        return
+    bak = path + ".bak-leakguard-" + datetime.date.today().strftime("%Y%m%d")
+    if not os.path.exists(bak):
+        shutil.copy2(path, bak)
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(new)
+    os.replace(tmp, path)
+    print("書き込みました。バックアップ: " + bak)
+
+
+main()

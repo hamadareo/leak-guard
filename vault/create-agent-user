@@ -1,0 +1,90 @@
+#!/usr/bin/env python3
+"""AI 作業用の、権限の低い専用ユーザーを作る（ユーザーご自身が sudo で実行する）。
+
+  sudo python3 create-agent-user --name aiwork --pubkey-file ~/agent.pub [--extra-groups video,render]        # 予行
+  sudo python3 create-agent-user --name aiwork --pubkey-file ~/agent.pub [--extra-groups video,render] --apply
+
+- sudo / docker / adm / wheel / root / leakvault などの強いグループは、指定しても拒否する。
+- パスワードはロックする（ssh の鍵だけで入る）。公開鍵は authorized_keys に 0600 で置く。
+- 既存のユーザーは、変更しない（すでにあれば断る）。
+"""
+import os
+import pwd
+import re
+import subprocess
+import sys
+
+FORBIDDEN = {"sudo", "docker", "adm", "wheel", "root", "admin", "shadow", "disk", "lxd", "libvirt", "leakvault",
+             "systemd-journal", "staff"}
+NAME_RX = re.compile(r"^[a-z][a-z0-9_-]{1,30}$")
+
+
+def parse(argv):
+    o, i = {}, 0
+    while i < len(argv):
+        a = argv[i]
+        if a == "--apply":
+            o["apply"] = True
+        elif a.startswith("--") and i + 1 < len(argv):
+            o[a[2:]] = argv[i + 1]
+            i += 1
+        i += 1
+    return o
+
+
+def main(argv):
+    o = parse(argv)
+    name = o.get("name", "")
+    if not NAME_RX.match(name) or name in ("root", os.environ.get("SUDO_USER", "root")):
+        print("create-agent-user: --name に、小文字の英数字のユーザー名を指定してください（root と、既存の作業ユーザーは不可）。", file=sys.stderr)
+        return 3
+    groups = [g for g in (o.get("extra-groups") or "").split(",") if g]
+    bad = [g for g in groups if g in FORBIDDEN]
+    if bad:
+        print("create-agent-user: 権限が強すぎるグループは指定できません: %s" % ",".join(bad), file=sys.stderr)
+        return 3
+    key = ""
+    kf = o.get("pubkey-file")
+    if kf:
+        try:
+            with open(os.path.expanduser(kf), encoding="utf-8") as f:
+                key = f.read().strip()
+        except OSError as e:
+            print("create-agent-user: 公開鍵を読めません: %s" % e, file=sys.stderr)
+            return 3
+        if not re.match(r"^(ssh-ed25519|ssh-rsa|ecdsa-sha2-\S+) \S+( .*)?$", key) or "\n" in key or "PRIVATE" in key:
+            print("create-agent-user: 公開鍵の形式ではありません（秘密鍵を渡していないか確認してください）。", file=sys.stderr)
+            return 3
+    try:
+        pwd.getpwnam(name)
+        print("create-agent-user: ユーザー %s はすでにあります。何も変更しません。" % name, file=sys.stderr)
+        return 3
+    except KeyError:
+        pass
+    apply = bool(o.get("apply"))
+    if apply and os.geteuid() != 0:
+        print("create-agent-user: 実行には root が必要です（sudo を付けてください）。", file=sys.stderr)
+        return 3
+    cmds = [["useradd", "-m", "-s", "/bin/bash"] + (["-G", ",".join(groups)] if groups else []) + [name],
+            ["passwd", "-l", name]]
+    if key:
+        home = "/home/" + name
+        cmds += [["install", "-d", "-o", name, "-g", name, "-m", "0700", home + "/.ssh"]]
+    for c in cmds:
+        print(("実行: " if apply else "予行: ") + " ".join(c))
+        if apply:
+            subprocess.run(c, check=True)
+    if key:
+        print(("実行: " if apply else "予行: ") + "公開鍵を %s/.ssh/authorized_keys に置く（0600）" % ("/home/" + name))
+        if apply:
+            p = "/home/%s/.ssh/authorized_keys" % name
+            with open(p, "w", encoding="utf-8") as f:
+                f.write(key + "\n")
+            subprocess.run(["chown", "%s:%s" % (name, name), p], check=True)
+            os.chmod(p, 0o600)
+    print("\nこのユーザーは、sudo・docker に入っていません。作成後の確認: id %s" % name)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

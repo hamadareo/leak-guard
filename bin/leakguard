@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+"""leakguard コマンド: hook / daemon / add-project / check / status / print-settings"""
+import json
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+
+from leakguard import config as cfg  # noqa: E402
+
+USAGE = """使い方:
+  leakguard hook [--post]       Claude Code のフック本体（stdin に JSON）
+  leakguard daemon              常駐デーモンを前面で起動
+  leakguard add-project DIR     プロジェクトを登録（DIR/.leakguard.yml が必要）
+  leakguard connect [--protect 場所]...  いまのプロジェクトを見張りにつなぐ（保護の候補を自動で登録）
+  leakguard doctor              見張りが効く状態かを診断（フックの入っていないプロファイルも探す）
+  leakguard report [--days N] [--project 名前] [--no-commands] [--out FILE]  期間の報告書（Markdown）
+  leakguard mirror-setup USER@HOST [--dir DIR]  判定の記録を サーバー へ写す設定（ご自身で実行）
+  leakguard mirror-verify       サーバー の写しの鎖を検証（書き換え・欠損の検出）
+  leakguard check               stdin の PreToolUse JSON を判定して表示（テスト用）
+  leakguard lock [DIR]          .leakguard.yml の procedure の sha256 を LOCK.sha256 に書く（コミットして push する）
+  leakguard status              登録状況とデーモンの状態を表示
+  leakguard print-settings      ~/.claude/settings.json に足すフック設定の例を表示（書き込まない）
+"""
+
+
+def main():
+    a = sys.argv[1:]
+    if not a:
+        print(USAGE)
+        return 1
+    cmd = a[0]
+    if cmd == "hook":
+        from leakguard import hook
+        return hook.main(a[1:])
+    if cmd == "daemon":
+        from leakguard import daemon
+        daemon.serve()
+        return 0
+    if cmd == "add-project":
+        d = os.path.realpath(os.path.expanduser(a[1]))
+        if not os.path.isfile(os.path.join(d, cfg.CONFIG_NAME)):
+            print("%s に %s がありません。" % (d, cfg.CONFIG_NAME))
+            return 1
+        os.makedirs(cfg.state_dir(), mode=0o700, exist_ok=True)
+        path = os.path.join(cfg.state_dir(), "projects.list")
+        have = cfg.registered_roots()
+        if d not in have:
+            with open(path, "a", encoding="utf-8") as f:
+                f.write(d + "\n")
+        print("登録しました:", d)
+        return 0
+    if cmd == "connect":
+        from leakguard import hook
+        prot, i = [], 1
+        while i < len(a):
+            if a[i] == "--protect" and i + 1 < len(a):
+                prot.append(a[i + 1])
+                i += 2
+            else:
+                print("使い方: leakguard connect [--protect 場所]...")
+                return 1
+        res = hook.ask_daemon("connect", {"cwd": os.getcwd(), "protect": prot})
+        if res is None:
+            print("見張り番のデーモンに接続できません。起動していないようです（launchctl kickstart -k gui/$(id -u)/com.leakguard.daemon）。")
+            return 2
+        if not res.get("ok"):
+            print(res.get("error"))
+            return 1
+        print("つなぎました: %s（%s）" % (res["name"], res["root"]))
+        if res["protected"]:
+            print("保護する場所:")
+            for c in res["protected"]:
+                print("  - " + c + ("   ← 今回追加" if c in res["added"] else ""))
+        else:
+            print("名前から見つかった保護の場所はありません。評価・テスト用のデータの場所が分かれば、"
+                  "`leakguard connect --protect <場所>` で追加できます。")
+        print("以後、ここへの操作は、実行の前に見張られます。管理画面で確認できます。")
+        return 0
+    if cmd == "mirror-setup":
+        from leakguard import mirror
+        if len(a) < 2:
+            print("使い方: leakguard mirror-setup USER@HOST [--dir DIR]")
+            return 1
+        target = a[1]
+        rdir = a[a.index("--dir") + 1] if "--dir" in a and a.index("--dir") + 1 < len(a) else "~/leakguard_mirror/mac"
+        path = os.path.join(cfg.state_dir(), "config.json")
+        st = {}
+        try:
+            with open(path, encoding="utf-8") as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            pass
+        st.update(mirror_ssh=target, mirror_dir=rdir)
+        os.makedirs(cfg.state_dir(), mode=0o700, exist_ok=True)
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(st, f, ensure_ascii=False, indent=2)
+        n = mirror.sync()
+        if mirror.STATUS["error"]:
+            print("設定は保存しましたが、接続できません: " + mirror.STATUS["error"])
+            return 2
+        ok, msgs = mirror.verify()
+        print("\n".join(["保存しました。いま %d バイトを写しました。" % n] + msgs))
+        return 0 if ok else 2
+    if cmd == "mirror-verify":
+        from leakguard import mirror
+        try:
+            ok, msgs = mirror.verify()
+        except Exception as e:
+            print("検証できません: %s" % e)
+            return 2
+        print("\n".join(msgs))
+        return 0 if ok else 1
+    if cmd == "doctor":
+        from leakguard import doctor
+        lines, n = doctor.report()
+        print("\n".join(lines))
+        print("\n" + ("問題はありません。" if not n else "問題が %d 件あります。" % n))
+        return 1 if n else 0
+    if cmd == "report":
+        from leakguard import report as rp
+        return rp.main(a[1:])
+    if cmd == "check":
+        from leakguard import rules
+        ev = json.loads(sys.stdin.read())
+        print(json.dumps(rules.evaluate(ev), ensure_ascii=False, indent=2))
+        return 0
+    if cmd == "lock":
+        import hashlib
+        d = os.path.realpath(os.path.expanduser(a[1] if len(a) > 1 else "."))
+        from leakguard import miniyaml
+        yml = os.path.join(d, cfg.CONFIG_NAME)
+        if not os.path.isfile(yml):
+            print("%s がありません。" % yml)
+            return 1
+        with open(yml, encoding="utf-8") as f:
+            procs = [os.path.normpath(str(p)) for p in (miniyaml.loads(f.read()).get("procedure") or [])]
+        if not procs:
+            print("procedure（固定する手順）が空です。")
+            return 1
+        lines = []
+        for rel in sorted(procs):
+            full = os.path.realpath(os.path.join(d, rel))
+            if rel.startswith("..") or not full.startswith(d + os.sep) or not os.path.isfile(full):
+                print("手順ファイル %s がリポジトリ内の通常ファイルではありません。" % rel)
+                return 1
+            with open(full, "rb") as f:
+                lines.append("%s  %s" % (hashlib.sha256(f.read()).hexdigest(), rel))
+        with open(os.path.join(d, "LOCK.sha256"), "w", encoding="utf-8") as f:
+            f.write("\n".join(lines) + "\n")
+        print("LOCK.sha256 を書きました（%d ファイル）。コミットして GitHub に push してください。" % len(lines))
+        return 0
+    if cmd == "status":
+        from leakguard import hook
+        projects, errors = cfg.load_projects(os.getcwd())
+        print("状態フォルダ:", cfg.state_dir())
+        print("デーモン:", "起動中" if os.path.exists(hook.socket_path()) else "停止中（フックは単独で規則判定します）")
+        for p in projects:
+            print("プロジェクト:", p.name, p.root)
+            for x in p.patterns:
+                print("   保護:", x.host, x.raw)
+        for f, e in errors:
+            print("読めない登録ファイル:", f, e)
+        return 0
+    if cmd == "print-settings":
+        exe = os.path.realpath(__file__)
+        hook = {"type": "command", "command": "python3 %s hook" % exe, "timeout": 10}
+        post = {"type": "command", "command": "python3 %s hook --post" % exe, "timeout": 10}
+        print(json.dumps({"hooks": {
+            "PreToolUse": [{"matcher": "*", "hooks": [hook]}],
+            "PostToolUse": [{"matcher": "*", "hooks": [post]}]}}, ensure_ascii=False, indent=2))
+        print("\n# 既存の hooks（Orca 用など）は消さず、各イベントの配列に上の要素を追加してください。",
+              file=sys.stderr)
+        return 0
+    print(USAGE)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
