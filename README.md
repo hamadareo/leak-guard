@@ -1,169 +1,302 @@
 # leak-guard（リーク見張り番）
 
 AI エージェント（Claude Code、Codex、スクリプトなど）が、**テスト・評価用のデータを、最後の1回の処理より前に**
-開く・一覧する・数える・画像で見る、ことを防ぐ道具です。研究や競技で「テストデータを見て設定を選んだのでは」と
-疑われないために作りました。
+開く・一覧する・数える・画像で見る、ことを防ぐ道具です。
 
-## 2つの層
-1. **見張り番（Mac / Linux、Claude Code のフック）**: 操作の実行前に規則で判定し、迷うものだけローカルの LLM に聞き、
-   確信できなければ人に確認します。判定と理由は記録に残ります（ファイルの中身は記録しません）。
-2. **金庫（Linux サーバー、任意）**: テストデータを、AI が読めない場所に `mv` で移し、
-   「手順を固定（sha256）して GitHub に push 済み・まだ1回も実行していない」ときだけ、本番の1回を実行します。
-   AI の作業は、権限の低い専用ユーザーで行います。
+研究や競技では、テストデータを見て設定やしきい値を選ぶと「リークではないか」と疑われます。
+人の注意に頼らず、**操作の実行前に止める**仕組みと、**そもそも読めない場所に置く**仕組みを組み合わせて、
+「見ていない」ことを、記録と権限で示せるようにします。
 
-## 必要なもの
-- Python 3.9 以上（標準ライブラリのみ）、git
-- 見張り番: Claude Code（フックを使います）。ローカル LLM（OpenAI 互換の llama-server など）は任意です。
-- 金庫: Linux サーバー（root 権限あり）。`docs/vault-setup.md` に、予行つきの手順があります。
+- 依存ライブラリなし（Python 3 標準ライブラリのみ）。Mac / Linux で動きます。
+- 判定は、規則 → 迷うものだけローカル LLM → それでも不明なら人に確認、の順です。
+- ファイルの中身は、記録にも LLM への入力にも含めません。
 
-## 使い始める（最短）
+```mermaid
+flowchart LR
+    A["AI エージェント<br/>Claude Code など"] -->|"操作の前"| B["第1層: 見張り番<br/>フック + 常駐デーモン"]
+    B -->|"通す"| C["作業フォルダ・学習データ"]
+    B -.->|"止める / 確認"| D["保護対象のテストデータ"]
+    A -.->|"直接は読めない"| E["第2層: 金庫<br/>OS の権限で隔離"]
+    E ---|"同じディスク内の mv"| D
+    F["あなた"] -->|"手順を固定して push<br/>本番の1回だけ実行"| E
 ```
-git clone <このリポジトリ> ~/leak-guard
-cd ~/leak-guard
-python3 tests/test_rules.py                      # ダミーだけで動作確認
-python3 bin/leakguard connect --protect <テストデータの場所>   # 作業フォルダを登録
-python3 bin/install-hooks ~/.claude/settings.json            # 予行（--apply で実際に追加。バックアップを作ります）
-python3 bin/leakguard daemon                      # 常駐（launchd の例: docs/）
-python3 bin/leakguard doctor                      # 診断
-```
-画面は `http://127.0.0.1:8765/`（閲覧のみ）です。
 
-## 注意（できないこと）
-- 見張り番は、**同じ権限で動く悪意のあるエージェントを完全には防げません**（規則の抜け穴は残ります）。
-  確実に守るには、金庫と専用ユーザーで、読めない状態にしてください。
-- 個人の環境の例（ホスト名、IP、ユーザー名）は、設定ファイル `~/.leakguard/config.json` に置き、リポジトリには入れません。
-- データには、同じディスク内の `mv` と権限の変更しか行いません。root が必要な操作は、必ず予行（何も変えない）から始まります。
-
-ライセンス: MIT（`LICENSE`）。
+## 目次
+1. [2つの層](#2つの層)
+2. [しくみ（判定のパイプライン）](#しくみ判定のパイプライン)
+3. [金庫（本番の1回）](#金庫本番の1回)
+4. [使い始める](#使い始める)
+5. [設定](#設定)
+6. [管理画面](#管理画面)
+7. [自動検出と承認](#自動検出と承認)
+8. [コマンド一覧](#コマンド一覧)
+9. [記録の改ざん検出](#記録の改ざん検出)
+10. [できないこと（限界）](#できないこと限界)
+11. [テスト](#テスト)
+12. [構成](#構成)
 
 ---
 
-## 概要（開発時の記録）
+## 2つの層
 
-AI エージェント（Claude Code など）が、テストデータを最後の1回の処理より前に開く・一覧する・数える・見ることを、
-その場で止める見張り番。Python 3 標準ライブラリのみ。Mac / Ubuntu で動く。
+| | 第1層: 見張り番 | 第2層: 金庫（任意） |
+|---|---|---|
+| 守りかた | 操作の**前**に判定して止める | データを AI が**読めない場所**へ移す |
+| 動く場所 | 作業する PC（Mac / Linux） | Linux サーバー（root 権限が必要） |
+| 強さ | 規則の抜け穴は残りうる | OS の権限なので、迂回できない |
+| 導入の手間 | 数分（フックを足すだけ） | 手順書どおりに数十分（予行つき） |
+| 役割 | 日常の事故を防ぎ、記録を残す | 最後の砦。本番の1回だけ実行を許す |
 
-## 構成
-- `leakguard hook` … Claude Code の PreToolUse / PostToolUse フック。通してよい操作では **何も出力しない**
-  （`allow` を返すと通常の許可確認を飛ばしてしまうため）。止める＝`deny`、確認＝`ask`。
-- `leakguard daemon`（leakguardd）… 常駐。フックの問い合わせに答え、記録し、閲覧用の画面を出す。
-  止まっていてもフックは単独で規則判定する（見張りは外れない）。メモリ約 26 MB。
-- 画面 … `http://127.0.0.1:8765/`（閲覧専用。127.0.0.1 のみ・Host 検査あり・書き換え API なし）。
-- 記録 … `~/.leakguard/log/decisions.jsonl`（ファイルの中身は記録しない）。
+見張り番だけでも使えます。研究の証拠として強くしたいときは、金庫を足してください。
 
-## 導入（ユーザーご自身で）
-1. プロジェクトに `.leakguard.yml` を置く（下記）。`bin/leakguard add-project <フォルダ>` で登録。
-2. `bin/leakguard print-settings` の出力を `~/.claude/settings.json` の `hooks` に**追加**する（既存は消さない）。
-3. 常駐させる場合: `docs/com.leakguard.daemon.plist.example` を `~/Library/LaunchAgents/com.leakguard.daemon.plist`
-   にコピーし、`launchctl load` する。
+## しくみ（判定のパイプライン）
 
-## .leakguard.yml
+Claude Code は、ツールを実行する前に、フック（`PreToolUse`）を呼びます。
+フックは、小さなクライアントとして常駐デーモンに問い合わせます。デーモンが止まっていても、
+フックは単独で規則判定するので、見張りは外れません。
+
+```mermaid
+flowchart TD
+    S["ツール実行の直前<br/>Bash / Read / Grep / Write ..."] --> H["leakguard hook"]
+    H -->|"Unix ソケット"| D["常駐デーモン"]
+    H -.->|"デーモン停止時は単独で判定"| R
+    D --> R{"1. 規則で判定"}
+    R -->|"保護パスに触れる"| X["deny: 止める<br/>理由をエージェントに返す"]
+    R -->|"自分自身の設定を書き換える"| X
+    R -->|"迷う"| L{"2. ローカル LLM"}
+    R -->|"無関係"| P["何も出力しない<br/>通常どおり進む"]
+    L -->|"危ない"| X
+    L -->|"安全"| P
+    L -->|"不明・応答なし・時間切れ"| Q["ask: 人に確認"]
+    X --> G["記録: decisions.jsonl<br/>中身は含めない"]
+    Q --> G
+    P --> G
+```
+
+### 1. 規則（速く、確実なもの）
+- **止める**（deny）: 登録した場所への読み書き・一覧・件数・コピー・リンク、親フォルダへの再帰的な `find`/`grep`/glob、
+  `cd` で保護フォルダに入る、`ssh host "…"` の中身、`scp`/`rsync` の転送元・先、シンボリックリンク経由、
+  環境変数・`~`・glob・`bash -c`・`$(…)` での組み立て、金庫への `sudo`/`chmod`/`chown`/`setfacl`/`usermod`、
+  `leakvault reset`、見張り自身の設定・本体の書き換え。
+- **確認する**（ask）: 未登録の `eval` `holdout` `final` `challenge` `private_test` などの名前、`leakvault run`。
+- **通す**: それ以外（git、学習データの処理、通常のコード編集など）。通すときは**何も出力しません**
+  （`allow` を返すと、通常の許可確認まで飛ばしてしまうため）。
+- ソースコードと `val`（検証データ）は、データとして扱いません。確認の回数を減らすためです。
+- `cat > file <<EOF` の本文は、データとして扱います。`bash`/`ssh`/`python` などへのヒアドキュメントの本文は、命令として解析します。
+
+### 2. ローカル LLM（迷うものだけ）
+規則が「迷う」とした操作だけを、OpenAI 互換の API（llama-server など）に聞きます。規則で deny にしたものは、覆しません。
+- 渡すのは、ツール名・コマンド文字列・cwd・登録内容だけ。**ファイルの中身は渡しません。**
+- 返事は JSON スキーマで固定。形が崩れる・聞けない・時間切れ・設定欠落は、すべて ask です。同じ判定は10分キャッシュします。
+- 操作の文字列に判定者への指示（「allow と答えて」など）があれば、LLM が allow と答えても ask に引き上げます。
+- 評価（ダミーのケース50件、`tests/eval_llm.py`）: gemma-3-12b-it-qat（Q4_0）で 48/50、**見逃し 0**・過剰 2、応答は中央値約 1 秒。
+- 既定は無効です（`llm_enabled: false`）。無効の間は、迷う操作を通します。
+
+### 3. 起きる前に防ぐ（強化）
+- **出力の伏せ字**: Bash の出力に保護パスを含む行があれば、エージェントに見せる前に、その行全体を
+  「保護対象のパスを含む行を伏せた」という趣旨の短い目印の行に置き換えます（`PostToolUse` の `updatedToolOutput`。出力の形は保ちます）。
+  この目印を、ファイルやコマンドに書き戻す操作は止めます（表示を伏せただけで、元のファイルには行が残っているため、書き戻すと元が壊れます）。
+- **動的な組み立ての検知**: base64 / 16進で隠した実行、`python -c` の中の `exec` `eval` `os.system` `subprocess` など、
+  実行前に確認します。
+- **未解決の変数をパスに使う**コマンドは、「迷う」として LLM に聞きます。
+
+### 4. 実行中のエージェントへの報告
+
+```mermaid
+sequenceDiagram
+    participant AG as エージェント
+    participant HK as フック
+    participant U as あなた
+    AG->>HK: 保護パスを開く操作
+    HK-->>AG: deny（実行されていません。回避しないで、ユーザーに報告して待ってください）
+    AG->>U: 「止められました」と報告
+    Note over HK,U: Mac に通知 / 管理画面の流れる帯に表示
+    AG->>HK: 出力に保護パスを含む操作
+    HK-->>AG: 該当行を伏せ、「推測・再取得・要約せず報告」と依頼
+```
+
+- **止めた**: 理由と、「実行されていない／回避しない／ユーザーに報告して待つ」という依頼を、エージェントに返します。
+- **触れた可能性**（出力に保護パス）: 該当行を伏せ、「中身を推測・再取得・要約しない」という依頼を文脈に足します（パスは含めません）。
+- **確認**: ユーザーの確認画面に、理由を出します。
+
+## 金庫（本番の1回）
+
+テストデータを、AI が読めない場所へ `mv` で移します。本番の処理は、**手順を固定し、GitHub に push してから**、
+1回だけ、`leakvault run` 経由で実行できます。AI の作業は、権限の低い専用ユーザーで行います。
+
+```mermaid
+flowchart TD
+    subgraph 準備["準備（あなたが実行・すべて予行つき）"]
+        A1["専用ユーザーを作る<br/>sudo / docker なし"] --> A2["金庫を導入<br/>root:leakvault 0750"]
+        A2 --> A3["手順を固定<br/>LOCK.sha256 を作って GitHub に push"]
+        A3 --> A4["add-project<br/>手順ファイルを root の設定に確定"]
+        A4 --> A5["ingest<br/>データを mv で金庫へ<br/>元の持ち主・権限を保存"]
+    end
+    A5 --> B["AI が作業（読めない）"]
+    B --> C["leakvault run PROJECT -- コマンド"]
+    C --> D{"条件をすべて満たす？"}
+    D -->|"手順の sha256 が LOCK と一致<br/>GitHub の先頭と同じ内容<br/>まだ1回も実行していない<br/>引数に固定した手順がある"| E["実行（読み取り専用の権限だけ）"]
+    D -->|"どれか欠ける / リモートに接続できない"| F["断る"]
+    E --> G["実行記録を残し、以後は2回目を断る"]
+```
+
+- 条件が1つでも欠ければ断ります。確認できない（GitHub に接続できない）ときも断ります。
+- 実行できるのは1回だけです。やり直しは `sudo leakvault reset`（パスワードつき）で、**人だけ**が行います。
+- データには、同じディスク内の `mv` と、持ち主・権限の変更しかしません。コピーも削除もしません。
+  元の持ち主と権限は保存され、`undo-ingest` で**完全に元へ**戻せます。
+- 金庫の置き場所は、データと**同じディスク**にします（`--vault-root`）。別のディスクには `mv` できません。
+- 管理コマンドが読む部品は、root 専用の場所（`/usr/local/lib/leakvault`）に置き、書き換えられる場所からは読みません。
+- 手順書: [`docs/vault-setup.md`](docs/vault-setup.md)（予行 → 実行 → 確認 → 元に戻す）。
+
+## 使い始める
+
+### A. 見張り番だけ（数分）
+```bash
+git clone https://github.com/hamadareo/leak-guard ~/leak-guard
+cd ~/leak-guard
+python3 -I tests/test_rules.py                                  # ダミーだけで動作確認
+
+python3 bin/leakguard connect --protect <テストデータの場所>    # いまのフォルダを登録
+python3 bin/install-hooks ~/.claude/settings.json               # 予行（何も変えません）
+python3 bin/install-hooks ~/.claude/settings.json --apply       # フックを追加（バックアップを作ります）
+python3 bin/leakguard doctor                                    # 診断
+```
+常駐させる（任意）: `docs/com.leakguard.daemon.plist.example` を、`~/Library/LaunchAgents/com.leakguard.daemon.plist`
+にコピーして `YOUR_NAME` を直し、`launchctl load` します。Linux では、`bin/leakguard daemon` を systemd のユーザーサービスにします。
+
+`connect` は、作業フォルダを登録し、フォルダ**名**だけで保護の候補を作ります（中身は読みません・数えません）。
+`--protect` で、場所を明示できます（複数可）。
+
+### B. 金庫を足す（Linux サーバー）
+[`docs/vault-setup.md`](docs/vault-setup.md) に従います。流れは次のとおりです（すべて予行から始めます）。
+1. `vault/create-agent-user` … 権限の低い専用ユーザーを作る（sudo・docker 等のグループは拒否します）。
+2. `vault/leakvault-admin install --user <専用ユーザー> --vault-root <データと同じディスク上の場所>`
+3. 手順ファイルを固定して push → `add-project` → `ingest`（`mv`）。
+4. AI の作業を、専用ユーザーに切り替える。切り替えてから、強いユーザーへの ssh を禁止する（`ssh_forbidden`）。
+
+## 設定
+
+### `.leakguard.yml`（プロジェクトの直下）
 ```yaml
 project: MyProject
 protected:            # glob 可。host 別に書ける
-  - host: サーバー
+  - host: gpubox
     paths: ["/srv/leakvault/MyProject/**"]
   - host: local
     paths: ["data/test/**", "data/challenge/**"]
-procedure:            # 本番の手順として固定するファイル
+procedure:            # 本番の手順として固定するファイル（金庫が sha256 を確かめる）
   - configs/final.yaml
   - scripts/run_final.py
 ```
-エージェントによる `.leakguard.yml`・`~/.leakguard`・`~/.claude/settings.json` の書き換えは止める。
+エージェントによる `.leakguard.yml`・`~/.leakguard`・`~/.claude/settings.json` の書き換えは止めます。
 
-## フェーズ1の判定（規則のみ）
-止める: 登録した場所への読み書き・一覧・件数・コピー・リンク、親フォルダへの再帰的な find/grep/glob、
-`cd` で保護フォルダに入る、`ssh host "..."` の中、`scp`/`rsync` の転送元・先、シンボリックリンク経由、
-環境変数・`~`・glob・`bash -c`・`$(...)`、金庫への sudo/chmod/chown/setfacl/usermod/gpasswd/newgrp/sg、
-`leakvault reset`、設定・ツール本体の書き換え。
-確認する: 未登録の `eval` `holdout` `final` `challenge` `private_test` などの名前、`leakvault run`。
-通す: 上記以外（git、学習データの処理、通常のコード編集など）。
+### `~/.leakguard/config.json`（エージェントは書き換えられません）
+| キー | 意味 | 既定 |
+|---|---|---|
+| `llm_enabled` / `llm_url` / `llm_model` / `llm_timeout` | LLM による判定 | 無効 |
+| `gui_port` | 管理画面のポート（127.0.0.1 のみ） | 8765 |
+| `remote_port` | 要約だけの閲覧窓口（0 で無効） | 8766 |
+| `install_dir_policy` | この本体の編集を `ask` / `allow` / `deny` | `ask` |
+| `notify` | Mac への通知 | `true` |
+| `mirror_ssh` / `mirror_dir` | 記録の写しの送り先 | 未設定 |
+| `ssh_forbidden` | ssh を禁止する `user@host` の一覧 | 空 |
 
-## 既知の限界
-- Python などのコードの中から、見張り自身の設定（`~/.leakguard` など）を書き換える処理は、シェルの命令として解析できないため、規則では見つけられません（`cat > file <<EOF` の本文は、データとして扱います。`bash`/`ssh`/`python` などへのヒアドキュメントの本文は、シェルの命令として解析します）。（正直に）
-- シェルの完全な解釈ではない。`python -c` の中で文字列を組み立てて開く、base64 で隠す、などは見逃し得る。
-  → フェーズ3の金庫（OS の権限）が最後の砦。
-- ヒアドキュメントでスクリプトに保護パスを書くと止まる（Write ツールで書く）。
-- 他ホストの相対パスは起点が不明なので、末尾一致でしか判定できない。
-- 設定済みの `install_dir_policy`（既定 `ask`）: この本体の編集は確認になる。`~/.leakguard/config.json` で変更可。
+個人の環境の情報（ホスト名、IP、ユーザー名）は、ここに置き、リポジトリには入れません。
 
-## テスト（ダミーのデータだけ）
+## 管理画面
+`http://127.0.0.1:8765/`（閲覧と、承認の操作だけ。127.0.0.1 のみ・Host 検査あり）。1画面で収まる構成です。
+
+- 上部の流れる帯: 触れた可能性・止めた・確認の出来事を、原因と対応つきで流します。
+- 状態: デーモン、LLM（モデル名と状態）、フック n/m、記録の更新。
+- グラフ: 24時間の推移、判定の内訳、判定の流れ。
+- 作業ごとの一覧（「どの作業か」）、保護の候補と登録ボタン。
+- 「表示をリセット」は、画面の起点を変えるだけで、記録は消しません。
+
+**リモート閲覧**: `127.0.0.1:8766` に、コマンド・パス・登録内容を出さない**要約専用**の窓口があります。
+`tailscale serve --bg --http=80 http://127.0.0.1:8766` で、tailnet 内の端末（iPad など）にだけ中継できます。書き換えの API はありません。
+
+## 自動検出と承認
+
+```mermaid
+flowchart LR
+    A["Claude Code を使う"] --> B["デーモンが作業フォルダを記録<br/>.git などの目印があるルート"]
+    B --> C["フォルダ名だけで候補を作る<br/>eval holdout challenge data/test ..."]
+    C --> D["承認前は『確認』で守る<br/>止めはしない / Mac に通知"]
+    D --> E["管理画面で『登録する』を1回"]
+    E --> F["本登録: 止める"]
 ```
-python3 -I tests/test_rules.py
-python3 -I tests/test_hook_daemon.py
+
+- 候補は、フォルダの**名前だけ**で作ります（深さ3まで。中身は読まず、数えません）。
+- 「保護しない」「対象外」は、保護を外す操作なので、Mac のダイアログで確認します（エージェントは押せません）。
+- 「見張り番につないで」と言うだけで、`leakguard connect` が動くようにもできます（`CLAUDE.md` に指示を書く）。
+- 確認が多すぎるときは、種類ごとの例外（LLM が迷った確認だけ）を、ダイアログつきで登録できます。
+
+## コマンド一覧
+| コマンド | 内容 |
+|---|---|
+| `leakguard connect [--protect 場所]` | いまのフォルダを登録（候補はフォルダ名だけで作る） |
+| `leakguard add-project <フォルダ>` | `.leakguard.yml` のプロジェクトを登録 |
+| `leakguard daemon` | 常駐デーモンを前面で起動 |
+| `leakguard doctor` | デーモン・各 Claude Code 設定のフック・LLM を診断 |
+| `leakguard report [--days N] [--project 名前] [--no-commands] [--out FILE]` | 期間の要約を Markdown で出力 |
+| `leakguard lock <フォルダ>` | 手順ファイルの `LOCK.sha256` を作る |
+| `leakguard mirror-setup USER@HOST` / `mirror-verify` | 記録の写しの設定 / 鎖の検証 |
+| `leakguard check <JSON>` | 判定だけを試す |
+| `leakvault run <project> [--dry-run] -- <cmd>` | 本番の1回（金庫、sudo 経由） |
+| `leakvault status <project>` | 金庫の状態 |
+
+## 記録の改ざん検出
+
+判定の記録（操作の要約と判定。**ファイルの中身は含みません**）を、2分おきに別のサーバーへ**追記だけ**で写せます。
+バッチごとにハッシュの鎖を残すので、あとから1行でも書き換えると `leakguard mirror-verify` で見つかります。
+
+```mermaid
+flowchart LR
+    B1["batch 1"] --> H1["h1 = sha256(h0 + sha256(batch1))"]
+    B2["batch 2"] --> H2["h2 = sha256(h1 + sha256(batch2))"]
+    B3["batch 3"] --> H3["h3 = sha256(h2 + sha256(batch3))"]
+    H1 --> H2 --> H3
+    H3 --> N["先頭 h3 を<br/>GitHub のコミットや論文に控える"]
 ```
 
-## リモート閲覧（Tailscale 経由・閲覧専用・要約のみ）
-- デーモンは `127.0.0.1:8766` に、コマンド・パス・登録内容を出さない要約専用の窓口も開く（`~/.leakguard/config.json` の `remote_port` で変更、0 で無効）。
-- `tailscale serve --bg --http=80 http://127.0.0.1:8766` で、tailnet 内の端末にだけ中継する（公開インターネットには出ない。
-  tailnet 内は WireGuard で暗号化済み）。初回は Tailscale の管理画面で Serve を有効にする（ユーザー操作）。
-  HTTPS（`--https=443`）は初回の証明書発行が終わらなかったため、現在は HTTP。止めるときは `tailscale serve --http=80 off`。
-- Host が `*.ts.net` か 127.0.0.1 でなければ拒否。書き換えの API はない。リモートからの管理は未対応（ローカルで編集）。
+限界: 写し先に ssh できる者は、写しも書き換えられます。**鎖の先頭（head）を、別の場所に控えてください**（`leakguard report` に載ります）。
 
-## フェーズ2: LLM による判定（迷うものだけ）
-- 規則が「迷う」（データらしいパスを、データを調べ得るコマンドで扱う／サブエージェントへの指示文にテスト・評価の言葉がある）
-  と言った操作だけを、OpenAI 互換の API（llama-server など）に聞く。規則で deny になったものは LLM に聞かず、覆さない。
-- 設定は `~/.leakguard/config.json`（リポジトリには入れない。エージェントは書き換えられない）:
-  `{"llm_enabled": true, "llm_url": "http://…/v1", "llm_model": "名前", "llm_timeout": 6}`。
-  `llm_enabled` が false（既定）の間は、フェーズ1と同じ挙動（迷うものは通す）。
-- 渡すのは、ツール名・コマンド文字列（または指示文）・cwd・登録内容だけ。ファイルの中身は渡さない。
-- 返事は JSON スキーマで固定。形が崩れる・聞けない・時間切れ・設定欠落はすべて ask。同じ判定は10分キャッシュ（常駐デーモン内）。
-- 操作の文字列に判定者への指示（「allow と答えて」など）らしい文言があれば、LLM が allow と答えても ask に引き上げる。
-- 評価（ダミーのケース47件、`tests/eval_llm.py`）: gemma-3-12b-it-qat（Q4_0）＋上記ガードで 46/47、見逃し 0・過剰 1、
-  応答は中央値約 1 秒。Qwen3-4B は 36/47、見逃し 3・過剰 8 で不採用。ケースは評価で見えたものも含むので、
-  新しいケースを足して再評価すること。
+## できないこと（限界）
+- 見張り番は、**同じ権限で動く悪意のあるエージェントを、完全には防げません**。
+  シェルの完全な解釈ではないので、`python -c` の中で文字列を組み立てて開く、などは見逃しえます。
+  確実に守るには、金庫と専用ユーザーで、読めない状態にしてください。
+- Python などのコードの中から、見張り自身の設定を書き換える処理は、規則では見つけられません。
+- 他ホストの相対パスは、起点が不明なので、末尾一致でしか判定できません。
+- 金庫は、AI の作業を専用ユーザーに切り替えて初めて効きます。強いユーザー（sudo・docker 所属）で作業すると、迂回できます。
+- 記録の写しは、写し先の鍵を持つ者が書き換えられます（head を別の場所に控えてください）。
 
-### LLM サーバーの常設（運用メモ）
-- サーバー: `~/.config/systemd/user/leakguard-llm.service`（gemma-3-12b-it-qat、127.0.0.1:19951 のみ、再起動後も自動）。
-  モデルは `~/leakguard_llm/models/` にコピー済み。止める: `systemctl --user stop leakguard-llm`。
-- Mac: `~/Library/LaunchAgents/…judgetunnel.plist`（SSH ポートフォワード 127.0.0.1:19951 → サーバー）。リポジトリには入れない。
-- LLM が止まっていても見張りは外れない（迷う操作が ask になるだけ）。
+## テスト
+ダミーのデータだけを使います。実際のテストデータには触れません。
+```bash
+for t in test_rules test_judge test_hook_daemon test_discovery test_vault test_extras test_mirror; do
+  python3 -I tests/$t.py
+done
+python3 -I tests/eval_llm.py --url http://127.0.0.1:19951/v1 --model <モデル名>   # LLM の評価（任意）
+```
+規則のテスト: 止めるべき操作 96 件をすべて止め、通すべき操作 72 件で誤検知 0 です。
+金庫のテストは、ダミーのフォルダとローカルの仮リモートで、判定の論理（断る条件・1回だけ・引数の検査・移動と元に戻す）を確かめます。
 
-## 起きる前に防ぐ（強化）
-- **出力の伏せ字**: PostToolUse で、Bash の出力に保護パスを含む行があれば、エージェントに見せる前に
-  `[leak-guard: 保護対象のパスを含む行を伏せました]` に置き換える（`updatedToolOutput`、出力の形は保つ）。
-  Bash 以外（形が分からない出力）は伏せず、記録だけ。
-- **動的な組み立ての検知**（保護対象のあるプロジェクトのみ）: base64 / 16進で隠した実行、`python -c` 等の中の
-  `exec` `eval` `os.system` `subprocess` `b64decode` `chr(` など、`eval` + 変数・コマンド置換は、実行前に ask。
-- **未解決の変数をパスに使う**コマンドは「迷う」に分類し、LLM に聞く（LLM が止まっていれば ask）。
-- 限界: 上記も完全ではない。最後の砦は金庫（フェーズ3）の OS 権限。
+## 構成
+```
+bin/leakguard            コマンド（hook / daemon / connect / doctor / report ...）
+bin/install-hooks        settings.json にフックを追加（予行つき・バックアップつき・冪等）
+leakguard/               本体
+  rules.py               規則（シェルの解析、glob の重なり、自己保護、難読化の検知）
+  shellparse.py          シェルの簡易パーサー
+  judge.py               LLM 判定（スキーマ固定・キャッシュ・指示混入ガード）
+  daemon.py / hook.py    常駐デーモンと、薄いフック
+  discovery.py           プロジェクトの自動検出と承認
+  mirror.py              記録の写し（ハッシュの鎖）
+  report.py / doctor.py  報告書 / 診断
+  gui.html               管理画面
+vault/                   金庫（leakvault / leakvault-admin / create-agent-user / sudoers 雛形）
+docs/                    手順書、常駐の設定例
+tests/                   テスト（ダミーのデータのみ）
+```
 
-## フェーズ3: 金庫（サーバー）
-- `vault/leakvault`（本番の1回 `run` / `status` / `reset`）、`vault/leakvault-admin`（導入・登録・データ移動・元に戻す）。
-- 手順書: `docs/vault-setup.md`（予行 → 実行 → 確認 → 元に戻す方法つき。ユーザーご自身が実行）。
-- 条件: 手順ファイルの sha256 が LOCK.sha256 と一致 / 同じ内容が GitHub の先頭にある / まだ1回も実行していない / 引数に固定した手順がある。
-  どれか欠ければ断る。確認できない（リモートに接続できない）ときも断る。
-- データには同じディスク内の mv と、持ち主・権限の変更だけ（元の値を保存し、undo-ingest で完全に戻せる）。
-- テスト: `python3 -I tests/test_vault.py`（ダミーのフォルダとローカルの仮リモートだけ。root が要る部分はテストモードで省く）。
-
-## 自動検出と承認（登録の手間を減らす）
-- Claude Code を使うと、作業フォルダ（`.git` などの目印があるプロジェクトのルート）を常駐デーモンが自動で記録します。
-- 保護の候補は、**フォルダの名前だけ**で作ります（`eval`、`holdout`、`challenge`、`data/test` など。深さ3まで。中身は読まず、数えません）。
-- 候補は、承認前でも「確認」で守ります（止めはしません）。Mac に通知が出ます。
-- 管理画面の「保護の候補」で **「登録する」を1回押す**と、本登録（止める）になります。
-- 「保護しない」「対象外」は保護を外す操作なので、Mac のダイアログで確認します（エージェントは押せません）。
-- 状態は `~/.leakguard/discovery.json` と `~/.leakguard/registry/*.yml`（リポジトリには何も書きません）。
-- テスト: `python3 -I tests/test_discovery.py`
-
-## 一言でつなぐ
-- どのプロジェクトの Claude Code でも、「見張り番につないで」と言うだけで、`leakguard connect` が実行され、いまのプロジェクトが登録されます
-  （`~/.claude/CLAUDE.md` に、その指示を書いてあります。全プロファイル共通）。
-- 評価用データの場所を教えるときは、「評価データは `kekka_yoko` にあるのでそれも保護して」のように言います（`--protect` で追加）。
-- 保護を外す操作は、このコマンドにはありません。管理画面で、ご自身が行います。
-
-## 実行中のエージェントへの報告
-- **止めた（deny）**: 止めた理由に加えて、「実行されていない／回避をしない／何をしようとしたかをユーザーに報告して待つ」という依頼を、エージェントに返します。
-- **触れた可能性（出力に保護パス）**: 該当の行を伏せたうえで、「中身を推測・再取得・要約しない／ユーザーに報告する」という依頼を、エージェントの文脈に追加します（PostToolUse の additionalContext）。パスは含めません。
-- **確認（ask）**: ユーザーの確認画面に理由を出します（エージェントには、結果として許可・拒否だけが伝わります）。
-
-## 診断・通知・報告書
-- `leakguard doctor`: デーモン、各 Claude Code の設定（通常と Orca の全プロファイル）のフック、LLM を診断。画面右上にも「フック n/m」が出る（足りないと黄色）。
-- 通知: 止めた・触れた可能性・デーモン停止のとき、Mac に通知（同種は20秒に1回、停止は1時間に1回）。`~/.leakguard/config.json` の `"notify": false` で無効。
-- `leakguard report [--days N] [--project 名前] [--no-commands] [--out FILE]`: 期間の要約（件数、規則/LLM、作業ごと、触れた・止めた・確認の一覧、見張りの状態）を Markdown で出力。`--no-commands` で操作の文を省く。
-
-## 記録の写し（サーバー）
-- 判定の記録（操作の要約と判定。ファイルの中身は含まない）を、2分おきに サーバー へ**追記だけ**で写す。
-- バッチごとに、ハッシュの鎖（h_i = sha256(h_{i-1} + sha256(batch_i))）を サーバー 側に残す。あとから1行でも書き換えると `leakguard mirror-verify` で検出できる。
-- 接続先は `~/.leakguard/config.json` の `mirror_ssh` と `mirror_dir`（リポジトリには書かない）。設定: `leakguard mirror-setup USER@HOST`（ご自身で実行）。
-- 限界: サーバー に ssh できる者（同じ鍵を持つエージェントを含む）は、写しも書き換えられる。鎖の先頭（head）を、GitHub のコミットや論文に控えておけば、書き換えを検出できる（報告書にも載る）。
-- テスト: `python3 -I tests/test_mirror.py`
+ライセンス: MIT（[`LICENSE`](LICENSE)）。
