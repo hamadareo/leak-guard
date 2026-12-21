@@ -310,6 +310,30 @@ class RuleTests(unittest.TestCase):
             d = rules.evaluate(self.fx.ev("Bash", command=c))
             self.assertFalse(d.get("uncertain"), c)
 
+    def test_fewer_confirmations_source_code_and_unprotected_places(self):
+        un = lambda c, cwd=None: rules.evaluate(self.fx.ev("Bash", cwd=cwd, command=c)).get("uncertain")
+        # ソースコード・設定は、名前に eval 等を含んでもデータではない（確認を増やさない）
+        for c in ("cat experiments/eval_follow.py", "cat scripts/final_run.sh", "cat configs/final.yaml",
+                  "head src/evaluate.py", "ssh gpubox 'cat experiments/eval_follow.py'"):
+            self.assertFalse(un(c), c)
+        # 単独の data や images は、ごく普通のフォルダ名（確認を増やさない）。2種類の組み合わせや、強い言葉は、迷う
+        self.assertFalse(un("ls outputs/goto_train/data"))
+        self.assertFalse(un("ls images"))
+        self.assertTrue(un("ls test_videos"))
+        self.assertTrue(un("ls holdout"))
+        # ログ・ノート・結果の入れ物は、これまでどおり、強い言葉を含めば迷う
+        self.assertTrue(un("cat results/eval_scores.log"))
+        # データらしいもの（動画・画像・csv）は、プロジェクトの中なら、これまでどおり迷う
+        self.assertTrue(un("cat labels.csv"))
+        self.assertTrue(un("ls eval_videos/a.mp4"))
+        # 保護の登録がない場所（プロジェクトの外）では、確認を出さない
+        outside = os.path.join(self.fx.tmp, "elsewhere")
+        os.makedirs(outside, exist_ok=True)
+        self.assertFalse(un("cat labels.csv", cwd=outside))
+        # 登録済みの保護パスへの操作は、プロジェクトの外からでも、これまでどおり止まる
+        d = rules.evaluate(self.fx.ev("Bash", cwd=outside, command="cat " + os.path.join(self.fx.root, "data/test/a.mp4")))
+        self.assertEqual(d["decision"], "deny")
+
     def test_unresolved_variable_goes_to_llm(self):
         ev = self.fx.ev("Bash", command="ls $UNKNOWN_DIR/labels.csv")
         d = rules.evaluate(ev)

@@ -466,6 +466,8 @@ AGENT_RX = re.compile(r"テスト|評価|決勝|ラベル|正解|答え|検証�
 # ソースコード・設定・文書は「データ」ではない。ただし評価・本番を示す強い言葉が付くものは別扱い。
 CODE_EXT = {".py", ".md", ".yaml", ".yml", ".toml", ".sh", ".js", ".ts", ".rs", ".c", ".cc", ".cpp", ".h",
             ".log", ".ini", ".cfg", ".tex", ".rst", ".ipynb", ".done", ".sql", ".html", ".css"}
+SOURCE_EXT = {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".ts", ".tsx", ".jsx", ".rs", ".go", ".c", ".cc",
+              ".cpp", ".h", ".hpp", ".java", ".rb", ".css", ".sql", ".toml", ".yaml", ".yml", ".ini", ".cfg"}
 STRONG_WORDS = {"eval", "evaluation", "final", "finals", "holdout", "challenge", "private", "hidden"}
 
 
@@ -478,17 +480,36 @@ def _dataish(path, base=None):
     ext = os.path.splitext(low)[1]
     if ext in DATAISH_EXT:
         return True
-    words = DATAISH_WORDS if ext not in CODE_EXT else STRONG_WORDS
+    if ext in SOURCE_EXT:          # ソースコードや設定は、名前に eval などを含んでもデータではない
+        return False
+    # 強い言葉（eval, final, holdout ...）は、単独でデータらしい。
+    # 一般的な言葉（data, images, labels, test ...）は、2種類以上が組み合わさったときだけ（data/test、test_videos など）。
+    # 単独の data や images は、ごく普通のフォルダ名なので、確認の対象にしない。
+    found = set()
     for comp in low.split("/"):
         for w in re.split(r"[^a-z0-9]+", comp):
-            if w in words:
+            if w in STRONG_WORDS:
                 return True
+            if ext not in CODE_EXT and w in DATAISH_WORDS:
+                found.add(w)
+    return len(found) >= 2
+
+
+def _in_protected_project(ctx, cwd):
+    """作業フォルダが、登録された（承認待ちの候補を含む）プロジェクトの中にあるか。"""
+    c = os.path.normpath(cwd or "")
+    for pr in ctx.projects:
+        r = os.path.normpath(getattr(pr, "root", "") or "")
+        if r and (c == r or c.startswith(r.rstrip("/") + "/")):
+            return True
     return False
 
 
 def _uncertain(ctx, tool, ti, cwd):
     """規則では決められない（LLM に聞くべき）理由。なければ None。"""
     if tool in ("Bash", "PowerShell"):
+        if not _in_protected_project(ctx, cwd):
+            return None            # 保護の登録がない場所では、確認しても守るものがない（確認を増やさない）
         cmds = shellparse.parse(ti.get("command") or "", cwd, ctx.env, ctx.homes)
         for c in cmds:
             names = {c.name} | {os.path.basename(a) for a in c.argv[:3]}
